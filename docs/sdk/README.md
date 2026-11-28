@@ -10,3 +10,4 @@
 - [Model Engine (`slimstack.models`)](models.md) — Unified async client for OpenAI-compatible chat completions and streaming.
 - [Tool Reflection & Execution (`slimstack.tools`)](tools.md) — Lightweight `@tool` decorator, `ToolRegistry`, and argument-validated tool execution.
 - [Agent Execution Loop (`slimstack.agents`)](agents.md) — Autonomous agent loop connecting models and tools.
+- [Document Loaders (`slimstack.loaders`)](loaders.md) — Minimal text and document loaders producing `Document` objects.

@@ -4,6 +4,7 @@ Minimal, zero-dependency inference and agent primitives.
 """
 
 from slimstack.agents import Agent, AgentResult, run_agent
+from slimstack.loaders import TextLoader
 from slimstack.models import Model, ModelError
 from slimstack.tools import Tool, ToolError, ToolRegistry, ToolResult, tool
 
@@ -15,6 +16,7 @@ __all__ = [
     "AgentResult",
     "Model",
     "ModelError",
+    "TextLoader",
     "Tool",
     "ToolError",
     "ToolRegistry",
