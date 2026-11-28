@@ -73,4 +73,4 @@ async for chunk in model.astream([Message(role="user", content="Write a haiku.")
 
 1. **Zero Metaclass / Inheritance Bloat:** A single clean `Model` class without complex inheritance trees or abstract wrappers.
 2. **Safe Secrets & Error Handling:** When network or HTTP errors occur, `ModelError` is raised with the HTTP status and provider response message, while automatically redacting API keys and avoiding Authorization header leaks.
-3. **Client Lifecycle Control:** When using `async with Model(...)` or `await model.aclose()`, internally managed `httpx.AsyncClient` instances are closed cleanly. User-provided clients are left untouched.
+3. **Client Lifecycle Control & Connection Pooling:** When using `async with Model(...)` or `await model.aclose()`, internally managed `httpx.AsyncClient` instances are closed cleanly. For high-throughput services handling concurrent agent requests, supply a shared `httpx.AsyncClient` via `Model(..., client=shared_client)` to leverage connection pooling and avoid ephemeral socket leaks.

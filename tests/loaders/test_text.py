@@ -277,3 +277,11 @@ def test_text_loader_permission_and_invalid_encoding(tmp_path: Path) -> None:
                 TextLoader().load(restricted)
         finally:
             restricted.chmod(0o644)
+
+
+def test_text_loader_negative_max_bytes_raises() -> None:
+    with pytest.raises(ValueError, match="max_bytes cannot be negative"):
+        TextLoader(max_bytes=-1)
+    with pytest.raises(ValueError, match="max_bytes cannot be negative"):
+        TextLoader(max_bytes=-100)
+

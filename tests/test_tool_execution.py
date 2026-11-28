@@ -60,6 +60,28 @@ def test_duplicate_registration_behavior() -> None:
     assert len(registry) == 1
     assert registry["fetch"]() == "second"
 
+    # Registering via decorator syntax without arguments
+    @registry.register
+    def bare_decorated(x: int) -> int:
+        return x * 2
+
+    assert "bare_decorated" in registry
+    assert registry["bare_decorated"](5) == 10
+
+    # Registering via decorator syntax with keyword arguments (override=True)
+    with pytest.raises(ToolError):
+        @registry.register
+        def bare_decorated(x: int) -> int:  # noqa: F811
+            return x * 3
+
+    @registry.register(override=True)
+    def bare_decorated(x: int) -> int:  # noqa: F811
+        return x * 4
+
+    assert registry["bare_decorated"](5) == 20
+
+    assert registry["fetch"]() == "second"
+
 
 def test_get_schemas() -> None:
     @tool

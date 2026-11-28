@@ -58,21 +58,34 @@ class ToolRegistry:
 
     def register(
         self,
-        tool_or_func: Tool | Callable[..., Any],
+        tool_or_func: Tool | Callable[..., Any] | None = None,
         *,
         override: bool = False,
-    ) -> Tool:
+    ) -> Any:
         """Register a Tool or ordinary function.
+
+        Can be called directly or used as a decorator with or without arguments:
+            registry.register(my_tool)
+            @registry.register
+            def my_func(): ...
+            @registry.register(override=True)
+            def my_func(): ...
 
         Raises ToolError if a tool with the same name exists and override is False.
         """
-        t = tool_or_func if isinstance(tool_or_func, Tool) else tool(tool_or_func)
-        if t.name in self._tools and not override:
-            raise ToolError(
-                f"Tool '{t.name}' is already registered. Set override=True to replace it."
-            )
-        self._tools[t.name] = t
-        return t
+        if tool_or_func is not None:
+            t = tool_or_func if isinstance(tool_or_func, Tool) else tool(tool_or_func)
+            if t.name in self._tools and not override:
+                raise ToolError(
+                    f"Tool '{t.name}' is already registered. Set override=True to replace it."
+                )
+            self._tools[t.name] = t
+            return t
+
+        def decorator(fn: Tool | Callable[..., Any]) -> Tool:
+            return self.register(fn, override=override)
+
+        return decorator
 
     def get(self, name: str) -> Tool | None:
         """Look up a registered tool by name, returning None if not found."""

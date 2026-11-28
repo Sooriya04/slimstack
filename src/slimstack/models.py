@@ -21,7 +21,12 @@ class ModelError(Exception):
 
 
 class Model:
-    """Unified client for OpenAI-compatible /v1/chat/completions endpoints."""
+    """Unified client for OpenAI-compatible /v1/chat/completions endpoints.
+
+    For high-throughput or long-running applications, pass a shared `httpx.AsyncClient`
+    via `client=...` or use `async with Model(...) as model:` to properly manage
+    connection pooling and socket closure.
+    """
 
     def __init__(
         self,

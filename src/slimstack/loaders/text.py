@@ -17,6 +17,8 @@ class TextLoader:
         errors: str = "strict",
         max_bytes: int | None = None,
     ) -> None:
+        if max_bytes is not None and max_bytes < 0:
+            raise ValueError(f"max_bytes cannot be negative, got {max_bytes}")
         self.encoding = encoding
         self.errors = errors
         self.max_bytes = max_bytes
