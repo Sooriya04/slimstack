@@ -35,7 +35,12 @@ print("Metadata:", docs[0].metadata)
 
 #### Methods
 
+- **`lazy_load(source: str | Path) -> Iterator[Document]`**
+  Lazily reads and yields `Document(content=..., metadata={"source": str(path)})`.
+  - Raises `FileNotFoundError` if the path does not exist (includes `str(path)`).
+  - Raises `IsADirectoryError` if `source` is a directory (includes `str(path)`).
+  - Raises `ValueError` if `source` is not a regular file (includes `str(path)`).
+  - Raises `ValueError` (chained from `UnicodeDecodeError`) if decoding fails, including filename and encoding in the message.
+
 - **`load(source: str | Path) -> list[Document]`**
-  Validates that `source` exists and is a regular file. Reads content and returns a single `Document(content=..., metadata={"source": str(path)})`.
-  - Raises `FileNotFoundError` if the file does not exist or is not a regular file.
-  - Raises `IsADirectoryError` if `source` is a directory.
+  Calls `list(self.lazy_load(source))` to return all documents in memory.
