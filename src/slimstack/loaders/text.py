@@ -11,9 +11,15 @@ from slimstack.types.documents import Document
 class TextLoader:
     """Loads plain text files into SlimStack Document objects."""
 
-    def __init__(self, encoding: str = "utf-8", errors: str = "strict") -> None:
+    def __init__(
+        self,
+        encoding: str = "utf-8-sig",
+        errors: str = "strict",
+        max_bytes: int | None = None,
+    ) -> None:
         self.encoding = encoding
         self.errors = errors
+        self.max_bytes = max_bytes
 
     def lazy_load(self, source: str | Path) -> Iterator[Document]:
         """Lazily load text from a file path and yield Document instances."""
@@ -25,6 +31,12 @@ class TextLoader:
         if not path.is_file():
             raise ValueError(f"Source is not a regular file: {path}")
 
+        size_bytes = path.stat().st_size
+        if self.max_bytes is not None and size_bytes > self.max_bytes:
+            raise ValueError(
+                f"File '{path}' exceeds max_bytes limit of {self.max_bytes} bytes (file size: {size_bytes} bytes)"
+            )
+
         try:
             text = path.read_text(encoding=self.encoding, errors=self.errors)
         except UnicodeDecodeError as exc:
@@ -32,7 +44,14 @@ class TextLoader:
                 f"Failed to decode '{path.name}' using encoding '{self.encoding}': {exc}"
             ) from exc
 
-        yield Document(content=text, metadata={"source": str(path)})
+        yield Document(
+            content=text,
+            metadata={
+                "source": str(path),
+                "file_name": path.name,
+                "size_bytes": size_bytes,
+            },
+        )
 
     def load(self, source: str | Path) -> list[Document]:
         """Load text from a file path and return a list containing all Document instances."""

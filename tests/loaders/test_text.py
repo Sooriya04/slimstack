@@ -23,7 +23,11 @@ def test_text_loader_lazy_load_vs_load(tmp_path: Path) -> None:
     first_doc = next(gen)
     assert isinstance(first_doc, Document)
     assert first_doc.content == "Hello, Lazy Loading!"
-    assert first_doc.metadata == {"source": str(test_file)}
+    assert first_doc.metadata == {
+        "source": str(test_file),
+        "file_name": test_file.name,
+        "size_bytes": test_file.stat().st_size,
+    }
 
     with pytest.raises(StopIteration):
         next(gen)
@@ -43,7 +47,73 @@ def test_text_loader_str_source_input(tmp_path: Path) -> None:
     docs = loader.load(str(test_file))
     assert len(docs) == 1
     assert docs[0].content == "String path support"
-    assert docs[0].metadata == {"source": str(test_file)}
+    assert docs[0].metadata == {
+        "source": str(test_file),
+        "file_name": "str_path.txt",
+        "size_bytes": test_file.stat().st_size,
+    }
+
+
+def test_text_loader_bom_removal_with_default_encoding(tmp_path: Path) -> None:
+    test_file = tmp_path / "bom_sample.txt"
+    test_file.write_bytes(b"\xef\xbb\xbfLeading BOM content")
+
+    loader = TextLoader()  # defaults to utf-8-sig
+    docs = loader.load(test_file)
+    assert len(docs) == 1
+    assert docs[0].content == "Leading BOM content"
+    assert "\ufeff" not in docs[0].content
+    assert docs[0].metadata["file_name"] == "bom_sample.txt"
+    assert docs[0].metadata["size_bytes"] == len(b"\xef\xbb\xbfLeading BOM content")
+
+
+def test_text_loader_metadata_fields(tmp_path: Path) -> None:
+    test_file = tmp_path / "metadata_test.md"
+    content = "# Document Header\nSample body line."
+    test_file.write_text(content, encoding="utf-8")
+
+    loader = TextLoader()
+    docs = loader.load(test_file)
+    assert len(docs) == 1
+
+    expected_metadata = {
+        "source": str(test_file),
+        "file_name": "metadata_test.md",
+        "size_bytes": test_file.stat().st_size,
+    }
+    assert docs[0].metadata == expected_metadata
+
+
+def test_text_loader_max_bytes_passing(tmp_path: Path) -> None:
+    test_file = tmp_path / "within_limit.txt"
+    test_file.write_text("1234567890", encoding="utf-8")  # 10 bytes
+
+    # 1. max_bytes is None (no guard)
+    loader_none = TextLoader(max_bytes=None)
+    assert len(loader_none.load(test_file)) == 1
+
+    # 2. size < max_bytes
+    loader_generous = TextLoader(max_bytes=100)
+    assert len(loader_generous.load(test_file)) == 1
+
+    # 3. size == max_bytes (boundary condition)
+    loader_exact = TextLoader(max_bytes=10)
+    assert len(loader_exact.load(test_file)) == 1
+
+
+def test_text_loader_max_bytes_exceeded_raises_value_error(tmp_path: Path) -> None:
+    test_file = tmp_path / "too_large.txt"
+    test_file.write_text("A" * 100, encoding="utf-8")  # 100 bytes
+
+    loader = TextLoader(max_bytes=50)
+
+    with pytest.raises(ValueError) as exc_info:
+        loader.load(test_file)
+
+    err_msg = str(exc_info.value)
+    assert str(test_file) in err_msg
+    assert "100" in err_msg
+    assert "50" in err_msg
 
 
 def test_text_loader_missing_file_error(tmp_path: Path) -> None:
@@ -103,7 +173,9 @@ def test_text_loader_errors_replace_mode(tmp_path: Path) -> None:
 
     assert len(docs) == 1
     assert "hello \ufffd world" in docs[0].content
-    assert docs[0].metadata == {"source": str(bad_file)}
+    assert docs[0].metadata["source"] == str(bad_file)
+    assert docs[0].metadata["file_name"] == "replace_bytes.txt"
+    assert docs[0].metadata["size_bytes"] == len(b"hello \x80 world")
 
 
 def test_text_loader_lazy_load_defers_io_until_iterated(tmp_path: Path) -> None:
@@ -115,7 +187,12 @@ def test_text_loader_lazy_load_defers_io_until_iterated(tmp_path: Path) -> None:
 
     deferred_file.write_text("Deferred content", encoding="utf-8")
     doc = next(gen)
-    assert doc == Document(content="Deferred content", metadata={"source": str(deferred_file)})
+    assert doc.content == "Deferred content"
+    assert doc.metadata == {
+        "source": str(deferred_file),
+        "file_name": "created_later.txt",
+        "size_bytes": deferred_file.stat().st_size,
+    }
 
     still_missing = tmp_path / "still_missing.txt"
     missing_gen = loader.lazy_load(still_missing)
@@ -130,7 +207,11 @@ def test_text_loader_empty_file(tmp_path: Path) -> None:
     docs = TextLoader().load(empty)
     assert len(docs) == 1
     assert docs[0].content == ""
-    assert docs[0].metadata == {"source": str(empty)}
+    assert docs[0].metadata == {
+        "source": str(empty),
+        "file_name": "empty.txt",
+        "size_bytes": 0,
+    }
 
 
 def test_text_loader_symlinks(tmp_path: Path) -> None:
@@ -149,7 +230,11 @@ def test_text_loader_symlinks(tmp_path: Path) -> None:
     docs = loader.load(valid_link)
     assert len(docs) == 1
     assert docs[0].content == "Symlinked content"
-    assert docs[0].metadata == {"source": str(valid_link)}
+    assert docs[0].metadata == {
+        "source": str(valid_link),
+        "file_name": "valid_link.txt",
+        "size_bytes": target.stat().st_size,
+    }
 
     assert broken_link.is_symlink()
     assert not broken_link.exists()
