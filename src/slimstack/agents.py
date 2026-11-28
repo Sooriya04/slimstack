@@ -69,13 +69,13 @@ class Agent:
         else:
             history = list(input_or_messages)
 
-        # Prepend system prompt if provided and not already present
-        if self.system_prompt:
-            if not history or history[0].role != "system":
-                history.insert(0, Message(role="system", content=self.system_prompt))
-
         if not history:
             raise ValueError("Cannot run agent with empty message history.")
+
+        # Prepend system prompt if provided and not already present
+        if self.system_prompt:
+            if history[0].role != "system":
+                history.insert(0, Message(role="system", content=self.system_prompt))
 
         iteration = 0
         last_response: ModelResponse | None = None

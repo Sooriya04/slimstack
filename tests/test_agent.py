@@ -414,6 +414,14 @@ async def test_agent_empty_history_validation() -> None:
 
 
 @pytest.mark.asyncio
+async def test_agent_empty_history_with_system_prompt() -> None:
+    model = _make_mock_model([])
+    agent = Agent(model=model, system_prompt="You are a helpful assistant.")
+    with pytest.raises(ValueError, match="Cannot run agent with empty message history"):
+        await agent.run([])
+
+
+@pytest.mark.asyncio
 async def test_agent_executing_async_tool() -> None:
     mock_responses = [
         {
