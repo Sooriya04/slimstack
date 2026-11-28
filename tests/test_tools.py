@@ -131,6 +131,35 @@ def test_annotated_parameter_descriptions() -> None:
     assert props["mode"]["default"] == "fast"
 
 
+def test_annotated_field_with_signature_default_and_multiple_metadata() -> None:
+    @tool
+    def configure(
+        limit: Annotated[int, Field(gt=0)] = 5,
+        retries: Annotated[int, "Max retries", Field(ge=0)] = 3,
+        threshold: Annotated[float, Field(le=1.0), "Upper threshold"] = 0.5,
+    ) -> None:
+        pass
+
+    params = configure.schema["function"]["parameters"]
+    props = params["properties"]
+
+    assert "required" not in params or params["required"] == []
+
+    assert props["limit"]["default"] == 5
+    assert props["limit"]["exclusiveMinimum"] == 0
+
+    assert props["retries"]["description"] == "Max retries"
+    assert props["retries"]["minimum"] == 0
+    assert props["retries"]["default"] == 3
+
+    assert props["threshold"]["description"] == "Upper threshold"
+    assert props["threshold"]["maximum"] == 1.0
+    assert props["threshold"]["default"] == 0.5
+
+    # Validate defaults work during argument validation
+    assert configure.validate_arguments({}) == {"limit": 5, "retries": 3, "threshold": 0.5}
+
+
 def test_nested_pydantic_models() -> None:
     class Coordinate(BaseModel):
         lat: float

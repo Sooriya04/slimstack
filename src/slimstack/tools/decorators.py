@@ -134,21 +134,32 @@ class Tool:
                     ann = Any
 
                 desc = doc_params.get(param_name)
-                field_info = None
+                field_infos: list[FieldInfo] = []
 
                 if get_origin(ann) is Annotated:
                     args = get_args(ann)
                     base_type = args[0]
                     for extra in args[1:]:
                         if isinstance(extra, FieldInfo):
-                            field_info = extra
-                            break
+                            field_infos.append(extra)
                         elif isinstance(extra, str):
                             desc = extra
-                            break
                     ann = base_type
 
-                if field_info is None:
+                if field_infos:
+                    field_info: Any = (
+                        field_infos[0]
+                        if len(field_infos) == 1
+                        else FieldInfo.merge_field_infos(*field_infos)
+                    )
+                    overrides: dict[str, Any] = {}
+                    if field_info.is_required() and param.default is not inspect.Parameter.empty:
+                        overrides["default"] = param.default
+                    if field_info.description is None and desc is not None:
+                        overrides["description"] = desc
+                    if overrides:
+                        field_info = FieldInfo.merge_field_infos(field_info, **overrides)
+                else:
                     if param.default is inspect.Parameter.empty:
                         field_info = Field(description=desc) if desc else ...
                     else:
