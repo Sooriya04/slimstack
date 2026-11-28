@@ -162,3 +162,20 @@ def test_frozen_immutability_attribute_reassignment() -> None:
 
     with pytest.raises(ValidationError):
         chunk.usage = None  # type: ignore[misc]
+
+
+def test_model_response_and_stream_chunk_json_roundtrip() -> None:
+    """Verify ModelResponse and StreamChunk round-trip cleanly via JSON."""
+    usage = Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
+    resp = ModelResponse(
+        message=Message(
+            role="assistant",
+            content=None,
+            tool_calls=[ToolCall(id="c1", name="lookup", arguments={"id": 1})],
+        ),
+        usage=usage,
+    )
+    assert ModelResponse.model_validate_json(resp.model_dump_json()) == resp
+
+    chunk = StreamChunk(delta="hi", finish_reason="stop", usage=usage)
+    assert StreamChunk.model_validate_json(chunk.model_dump_json()) == chunk

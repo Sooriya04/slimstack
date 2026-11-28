@@ -217,3 +217,18 @@ def test_nested_immutability_evaluation() -> None:
     # However, Python dict references remain mutable internally to preserve standard JSON compatibility
     tc.arguments["q"] = "updated_query"
     assert tc.arguments["q"] == "updated_query"
+
+
+def test_message_json_roundtrip_with_tool_calls() -> None:
+    """Verify Message with tool_calls serializes to JSON and deserializes identically."""
+    msg = Message(
+        role="assistant",
+        content="Calling tool",
+        tool_calls=[
+            ToolCall(id="call_1", name="search", arguments={"q": "slimstack", "limit": 5}),
+            ToolCall(id="call_2", name="ping", arguments={}),
+        ],
+    )
+    roundtripped = Message.model_validate_json(msg.model_dump_json())
+    assert roundtripped == msg
+    assert isinstance(roundtripped.tool_calls, tuple)

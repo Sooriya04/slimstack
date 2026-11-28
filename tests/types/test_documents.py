@@ -169,3 +169,17 @@ def test_nested_mutability_limitation_documentation() -> None:
     assert chunk.embedding is not None
     chunk.embedding.append(0.3)
     assert chunk.embedding == [0.1, 0.2, 0.3]
+
+
+def test_empty_content_and_chunk_int_embedding_coercion() -> None:
+    """Verify empty content is valid and int embeddings coerce to float lists."""
+    doc = Document(content="")
+    assert doc.content == ""
+
+    chunk_int = Chunk(id="c_int", doc_id="d1", content="", embedding=[0, 1])  # type: ignore[list-item]
+    assert chunk_int.content == ""
+    assert chunk_int.embedding == [0.0, 1.0]
+    assert all(isinstance(v, float) for v in chunk_int.embedding)
+
+    chunk_empty_emb = Chunk(id="c_empty", doc_id="d1", content="", embedding=[])
+    assert chunk_empty_emb.embedding == []
