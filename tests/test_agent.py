@@ -1,5 +1,6 @@
 """Tests for Agent execution loop using mocked model and tools."""
 
+import asyncio
 import json
 from typing import Any
 
@@ -7,7 +8,7 @@ import httpx
 import pytest
 
 from slimstack.agents import Agent, AgentResult, run_agent
-from slimstack.models import Model
+from slimstack.models import Model, ModelError
 from slimstack.tools import ToolRegistry, tool
 from slimstack.types import Message
 
@@ -467,3 +468,290 @@ async def test_agent_executing_async_tool() -> None:
     assert result.iterations == 2
     assert result.messages[2].role == "tool"
     assert result.messages[2].content == "status: operational"
+
+
+@pytest.mark.asyncio
+async def test_agent_does_not_duplicate_existing_system_message() -> None:
+    recorded_requests: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        recorded_requests.append(json.loads(request.read()))
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"role": "assistant", "content": "Hello!"}}]},
+        )
+
+    model = Model(model_name="test-model", client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    agent = Agent(model=model, system_prompt="Agent")
+
+    history = [
+        Message(role="system", content="Caller"),
+        Message(role="user", content="Hi"),
+    ]
+    result = await agent.run(history)
+
+    sent_msgs = recorded_requests[0]["messages"]
+    system_msgs = [m for m in sent_msgs if m["role"] == "system"]
+    assert len(system_msgs) == 1
+    assert system_msgs[0]["content"] == "Caller"
+    assert result.messages[0].content == "Caller"
+
+
+@pytest.mark.asyncio
+async def test_agent_payload_omits_empty_tools_and_forwards_kwargs() -> None:
+    no_tool_requests: list[dict[str, Any]] = []
+
+    def no_tool_handler(request: httpx.Request) -> httpx.Response:
+        no_tool_requests.append(json.loads(request.read()))
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"role": "assistant", "content": "ok"}}]},
+        )
+
+    model_no_tools = Model(
+        model_name="test-model",
+        client=httpx.AsyncClient(transport=httpx.MockTransport(no_tool_handler)),
+    )
+    agent_no_tools = Agent(model=model_no_tools)
+    await agent_no_tools.run("Hi", temperature=0.2)
+
+    assert "tools" not in no_tool_requests[0]
+    assert no_tool_requests[0]["temperature"] == 0.2
+
+    tool_requests: list[dict[str, Any]] = []
+
+    def tool_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.read())
+        tool_requests.append(body)
+        if len(tool_requests) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [
+                                    {
+                                        "id": "call_1",
+                                        "type": "function",
+                                        "function": {"name": "ping", "arguments": "{}"},
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"role": "assistant", "content": "done"}}]},
+        )
+
+    @tool
+    def ping() -> str:
+        return "pong"
+
+    model_with_tools = Model(
+        model_name="test-model",
+        client=httpx.AsyncClient(transport=httpx.MockTransport(tool_handler)),
+    )
+    agent_with_tools = Agent(model=model_with_tools, tools=[ping])
+    await agent_with_tools.run("Ping", temperature=0.2)
+
+    assert len(tool_requests) == 2
+    assert all(req["temperature"] == 0.2 for req in tool_requests)
+    assert all("tools" in req for req in tool_requests)
+
+
+@pytest.mark.asyncio
+async def test_agent_concurrent_runs_isolated() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.read())
+        msgs = body["messages"]
+        user_text = msgs[0]["content"]
+        if len(msgs) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [
+                                    {
+                                        "id": f"call_{user_text}",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "echo_async",
+                                            "arguments": json.dumps({"tag": user_text}),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"role": "assistant", "content": f"Final {user_text}"}}]},
+        )
+
+    @tool
+    async def echo_async(tag: str) -> str:
+        await asyncio.sleep(0.02 if tag == "A" else 0.005)
+        return f"tool_{tag}"
+
+    model = Model(model_name="test-model", client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    agent = Agent(model=model, tools=[echo_async])
+
+    res_a, res_b = await asyncio.gather(agent.run("A"), agent.run("B"))
+
+    assert res_a.content == "Final A"
+    assert res_a.messages[0].content == "A"
+    assert res_a.messages[2].content == "tool_A"
+
+    assert res_b.content == "Final B"
+    assert res_b.messages[0].content == "B"
+    assert res_b.messages[2].content == "tool_B"
+
+
+@pytest.mark.asyncio
+async def test_agent_max_iterations_one_executes_tool_and_flags_limit() -> None:
+    mock_responses = [
+        {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "ping", "arguments": "{}"},
+                            }
+                        ],
+                    }
+                }
+            ]
+        }
+    ]
+    model = _make_mock_model(mock_responses)
+
+    @tool
+    def ping() -> str:
+        return "pong"
+
+    agent = Agent(model=model, tools=[ping], max_iterations=1)
+    result = await agent.run("Ping")
+
+    assert result.iterations == 1
+    assert result.max_iterations_reached is True
+    assert result.content is None
+    assert len(result.messages) == 3
+    assert result.messages[-1].role == "tool"
+    assert result.messages[-1].content == "pong"
+
+
+@pytest.mark.asyncio
+async def test_agent_recovers_from_unknown_tool_and_invalid_args() -> None:
+    mock_responses = [
+        {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "c_unknown",
+                                "type": "function",
+                                "function": {"name": "ghost_tool", "arguments": "{}"},
+                            },
+                            {
+                                "id": "c_bad_args",
+                                "type": "function",
+                                "function": {
+                                    "name": "add",
+                                    "arguments": json.dumps({"a": "not_int", "b": 2}),
+                                },
+                            },
+                        ],
+                    }
+                }
+            ]
+        },
+        {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "Recovered after tool errors.",
+                    }
+                }
+            ]
+        },
+    ]
+
+    @tool
+    def add(a: int, b: int) -> int:
+        return a + b
+
+    model = _make_mock_model(mock_responses)
+    agent = Agent(model=model, tools=[add])
+    result = await agent.run("Run tools")
+
+    assert result.iterations == 2
+    assert result.content == "Recovered after tool errors."
+    assert result.messages[2].role == "tool"
+    assert result.messages[2].tool_call_id == "c_unknown"
+    assert "ghost_tool" in (result.messages[2].content or "")
+    assert result.messages[3].role == "tool"
+    assert result.messages[3].tool_call_id == "c_bad_args"
+    assert "Error" in (result.messages[3].content or "")
+
+
+@pytest.mark.asyncio
+async def test_agent_propagates_model_error_mid_loop() -> None:
+    turn = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal turn
+        turn += 1
+        if turn == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [
+                                    {
+                                        "id": "c_1",
+                                        "type": "function",
+                                        "function": {"name": "ping", "arguments": "{}"},
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(500, text="Upstream failure")
+
+    @tool
+    def ping() -> str:
+        return "pong"
+
+    model = Model(model_name="test-model", client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    agent = Agent(model=model, tools=[ping])
+
+    with pytest.raises(ModelError) as exc_info:
+        await agent.run("Go")
+    assert exc_info.value.status_code == 500
