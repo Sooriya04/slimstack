@@ -400,3 +400,202 @@ async def test_boolean_usage_counts_ignored(usage_payload: dict[str, Any]) -> No
     assert response.usage is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"choices": []},
+        {"choices": None},
+        {"choices": ["bad"]},
+        {"choices": [{"message": "bad"}]},
+        [],
+    ],
+)
+async def test_agenerate_malformed_provider_payload_raises_model_error(payload: Any) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=payload)
+
+    client = _make_mock_client(handler)
+    model = Model(model_name="gpt-4o", client=client)
+
+    with pytest.raises(ModelError):
+        await model.agenerate([Message(role="user", content="Hi")])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raw_args", "expected_args"),
+    [
+        ("{bad", {"raw": "{bad"}),
+        ({"city": "NYC"}, {"city": "NYC"}),
+        (None, {"raw": None}),
+    ],
+)
+async def test_tool_call_argument_parsing_variants(
+    raw_args: Any, expected_args: dict[str, Any]
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {"name": "fn", "arguments": raw_args},
+                                }
+                            ],
+                        }
+                    }
+                ]
+            },
+        )
+
+    client = _make_mock_client(handler)
+    model = Model(model_name="gpt-4o", client=client)
+
+    response = await model.agenerate([Message(role="user", content="Hi")])
+    assert response.message.tool_calls is not None
+    assert response.message.tool_calls[0].arguments == expected_args
+
+    # Non-dict tool call entries are skipped, yielding tool_calls is None
+    def non_dict_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "fallback",
+                            "tool_calls": [None],
+                        }
+                    }
+                ]
+            },
+        )
+
+    model_non_dict = Model(model_name="gpt-4o", client=_make_mock_client(non_dict_handler))
+    resp_non_dict = await model_non_dict.agenerate([Message(role="user", content="Hi")])
+    assert resp_non_dict.message.tool_calls is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "usage_payload",
+    [
+        "bad",
+        {},
+        {"prompt_tokens": -1, "completion_tokens": 0, "total_tokens": 0},
+        {"prompt_tokens": "1", "completion_tokens": 0, "total_tokens": 1},
+        {"prompt_tokens": True, "completion_tokens": 0, "total_tokens": 1},
+    ],
+)
+async def test_invalid_usage_payloads_ignored(usage_payload: Any) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                "usage": usage_payload,
+            },
+        )
+
+    client = _make_mock_client(handler)
+    model = Model(model_name="gpt-4o", client=client)
+
+    response = await model.agenerate([Message(role="user", content="Hi")])
+    assert response.usage is None
+
+
+@pytest.mark.asyncio
+async def test_streaming_empty_choices_usage_null_delta_and_eof_without_done() -> None:
+    sse_body = (
+        b'data: {"choices": [{"delta": {"content": null}}]}\n\n'
+        b'data: {"choices": [{"delta": {"content": "Hi"}}]}\n\n'
+        b'data: {"choices": [], "usage": {"prompt_tokens": 4, "completion_tokens": 1, "total_tokens": 5}}\n\n'
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=sse_body)
+
+    client = _make_mock_client(handler)
+    model = Model(model_name="gpt-4o", client=client)
+
+    chunks = [c async for c in model.astream([Message(role="user", content="Hi")])]
+    assert len(chunks) == 3
+    assert chunks[0].delta == ""
+    assert chunks[1].delta == "Hi"
+    assert chunks[2].delta == ""
+    assert chunks[2].usage is not None
+    assert chunks[2].usage.total_tokens == 5
+
+
+@pytest.mark.asyncio
+async def test_streaming_error_redacts_api_key_and_wraps_midstream_network_error() -> None:
+    secret = "sk-stream-secret-98765"
+
+    def err_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, content=f"Invalid key {secret}".encode())
+
+    model_err = Model(model_name="gpt-4o", api_key=secret, client=_make_mock_client(err_handler))
+    with pytest.raises(ModelError) as exc_info:
+        async for _ in model_err.astream([Message(role="user", content="Hi")]):
+            pass
+    assert exc_info.value.status_code == 401
+    assert secret not in str(exc_info.value)
+    assert "[REDACTED]" in str(exc_info.value)
+
+    class FailingStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> Any:
+            yield b'data: {"choices": [{"delta": {"content": "Part1"}}]}\n\n'
+            raise httpx.ReadError("mid-stream disconnect")
+
+    def stream_fail_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=FailingStream())
+
+    model_fail = Model(model_name="gpt-4o", client=_make_mock_client(stream_fail_handler))
+    received: list[str] = []
+    with pytest.raises(ModelError, match="Network error during streaming"):
+        async for chunk in model_fail.astream([Message(role="user", content="Hi")]):
+            received.append(chunk.delta)
+    assert received == ["Part1"]
+
+
+@pytest.mark.asyncio
+async def test_auth_and_network_error_sanitization(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-should-be-suppressed")
+    seen_headers: list[httpx.Headers] = []
+
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.append(request.headers)
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"role": "assistant", "content": "ok"}}]},
+        )
+
+    model_no_auth = Model(model_name="gpt-4o", api_key="", client=_make_mock_client(ok_handler))
+    await model_no_auth.agenerate([Message(role="user", content="Hi")])
+    assert "authorization" not in seen_headers[0]
+
+    secret = "sk-req-err-secret-54321"
+
+    def req_err_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.RequestError(f"Failed calling with {secret}", request=request)
+
+    model_req_err = Model(
+        model_name="gpt-4o",
+        api_key=secret,
+        client=_make_mock_client(req_err_handler),
+    )
+    with pytest.raises(ModelError) as exc_info:
+        await model_req_err.agenerate([Message(role="user", content="Hi")])
+    assert secret not in str(exc_info.value)
+    assert "[REDACTED]" in str(exc_info.value)
+
+
