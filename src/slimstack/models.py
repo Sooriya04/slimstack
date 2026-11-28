@@ -102,13 +102,9 @@ class Model:
         p_tokens = raw_usage.get("prompt_tokens")
         c_tokens = raw_usage.get("completion_tokens")
         t_tokens = raw_usage.get("total_tokens")
-        if (
-            isinstance(p_tokens, int)
-            and isinstance(c_tokens, int)
-            and isinstance(t_tokens, int)
-            and p_tokens >= 0
-            and c_tokens >= 0
-            and t_tokens >= 0
+        if all(
+            not isinstance(v, bool) and isinstance(v, int) and v >= 0
+            for v in (p_tokens, c_tokens, t_tokens)
         ):
             try:
                 return Usage(

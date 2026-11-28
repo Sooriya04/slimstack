@@ -374,3 +374,29 @@ async def test_non_dict_provider_response_raises_model_error(payload: Any) -> No
         await model.agenerate([Message(role="user", content="Hi")])
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "usage_payload",
+    [
+        {"prompt_tokens": True, "completion_tokens": 0, "total_tokens": 1},
+        {"prompt_tokens": 1, "completion_tokens": False, "total_tokens": 1},
+        {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": True},
+    ],
+)
+async def test_boolean_usage_counts_ignored(usage_payload: dict[str, Any]) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                "usage": usage_payload,
+            },
+        )
+
+    client = _make_mock_client(handler)
+    model = Model(model_name="gpt-4o", client=client)
+
+    response = await model.agenerate([Message(role="user", content="Hi")])
+    assert response.usage is None
+
+
