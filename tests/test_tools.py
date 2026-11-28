@@ -221,3 +221,121 @@ def test_invalid_or_unsupported_annotations() -> None:
 def test_non_callable_target_raises_error() -> None:
     with pytest.raises(ToolError):
         Tool("not_a_callable")  # type: ignore[arg-type]
+
+
+def test_tool_unannotated_variadic_zero_arg_and_parens_decorator() -> None:
+    @tool()
+    def ping() -> str:
+        """Zero-argument tool with empty parens."""
+        return "pong"
+
+    ping_params = ping.schema["function"]["parameters"]
+    assert ping_params["properties"] == {}
+    assert ping() == "pong"
+
+    @tool
+    def flexible(x, *args: int, **kwargs: str) -> Any:  # type: ignore[no-untyped-def]
+        return x
+
+    flex_params = flexible.schema["function"]["parameters"]
+    assert list(flex_params["properties"].keys()) == ["x"]
+    assert "args" not in flex_params["properties"]
+    assert "kwargs" not in flex_params["properties"]
+    assert flexible.validate_arguments({"x": "anything"}) == {"x": "anything"}
+
+
+@pytest.mark.parametrize(
+    ("fn_factory", "expected_desc"),
+    [
+        (
+            "sphinx",
+            "Sphinx description.",
+        ),
+        (
+            "numpy",
+            "NumPy description.",
+        ),
+        (
+            "google_typed",
+            "Typed Google description.",
+        ),
+        (
+            "annotated_override",
+            "Annotated wins.",
+        ),
+    ],
+)
+def test_docstring_param_styles_and_annotated_precedence(
+    fn_factory: str, expected_desc: str
+) -> None:
+    if fn_factory == "sphinx":
+        @tool
+        def fn(val: int) -> None:
+            """Summary.
+
+            :param val: Sphinx description.
+            """
+
+    elif fn_factory == "numpy":
+        @tool
+        def fn(val: int) -> None:
+            """Summary.
+
+            Parameters:
+                val: NumPy description.
+            """
+
+    elif fn_factory == "google_typed":
+        @tool
+        def fn(val: int) -> None:
+            """Summary.
+
+            Args:
+                val (int): Typed Google description.
+            """
+
+    else:
+        @tool
+        def fn(val: Annotated[int, "Annotated wins."]) -> None:
+            """Summary.
+
+            Args:
+                val: Docstring loses.
+            """
+
+    props = fn.schema["function"]["parameters"]["properties"]
+    assert props["val"]["description"] == expected_desc
+
+
+def test_stringified_unresolvable_hint_falls_back_gracefully() -> None:
+    def forward_ref_tool(item: "MissingForwardType", count: int = 1) -> str:  # type: ignore[name-defined]  # noqa: F821
+        return f"{item}:{count}"
+
+    wrapped = Tool(forward_ref_tool)
+    props = wrapped.schema["function"]["parameters"]["properties"]
+    assert "item" in props
+    assert "count" in props
+    assert wrapped.validate_arguments({"item": "ok"}) == {"item": "ok", "count": 1}
+
+
+def test_callable_instance_and_positional_only_defaults() -> None:
+    class Multiplier:
+        """Multiply a number by factor."""
+
+        def __call__(self, x: int, factor: int = 2) -> int:
+            return x * factor
+
+    callable_tool = Tool(Multiplier(), name="custom")
+    props = callable_tool.schema["function"]["parameters"]["properties"]
+    assert callable_tool.name == "custom"
+    assert props["x"]["type"] == "integer"
+    assert props["factor"]["default"] == 2
+    assert callable_tool.call_with_kwargs(callable_tool.validate_arguments({"x": 7})) == 14
+
+    def pos_only(a: int = 1, b: int = 2, /) -> tuple[int, int]:
+        return (a, b)
+
+    pos_tool = Tool(pos_only)
+    validated = pos_tool.validate_arguments({"b": 99})
+    assert validated == {"a": 1, "b": 99}
+    assert pos_tool.call_with_kwargs(validated) == (1, 99)

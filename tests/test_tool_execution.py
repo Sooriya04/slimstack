@@ -244,3 +244,104 @@ def test_pydantic_model_output_formatting() -> None:
     res = registry.execute(call)
     assert res.success is True
     assert json.loads(res.content) == {"user_id": 42, "username": "lois"}
+
+
+@pytest.mark.asyncio
+async def test_aexecute_sync_unknown_invalid_and_exception() -> None:
+    @tool
+    def sync_echo(text: str) -> str:
+        return f"sync:{text}"
+
+    @tool
+    async def async_fail(x: int) -> int:
+        raise RuntimeError("async boom")
+
+    registry = ToolRegistry([sync_echo, async_fail])
+
+    # 1. Sync tool executed via aexecute
+    res_sync = await registry.aexecute(ToolCall(id="c1", name="sync_echo", arguments={"text": "hi"}))
+    assert res_sync.success is True
+    assert res_sync.content == "sync:hi"
+
+    # 2. Unknown tool via aexecute
+    res_unknown = await registry.aexecute(ToolCall(id="c2", name="nope", arguments={}))
+    assert res_unknown.success is False
+    assert "is not registered" in res_unknown.content
+
+    # 3. Invalid args via aexecute
+    res_invalid = await registry.aexecute(ToolCall(id="c3", name="async_fail", arguments={"x": "bad"}))
+    assert res_invalid.success is False
+    assert "Error: Invalid arguments" in res_invalid.content
+
+    # 4. Async tool exception via aexecute
+    res_err = await registry.aexecute(ToolCall(id="c4", name="async_fail", arguments={"x": 1}))
+    assert res_err.success is False
+    assert "async boom" in (res_err.error or "")
+    assert "Error executing tool 'async_fail'" in res_err.content
+
+
+def test_output_formatting_falsy_and_circular() -> None:
+    @tool
+    def ret_zero() -> int:
+        return 0
+
+    @tool
+    def ret_false() -> bool:
+        return False
+
+    @tool
+    def ret_empty_str() -> str:
+        return ""
+
+    @tool
+    def ret_circular() -> dict[str, Any]:
+        d: dict[str, Any] = {}
+        d["self"] = d
+        return d
+
+    registry = ToolRegistry([ret_zero, ret_false, ret_empty_str, ret_circular])
+
+    assert registry.execute(ToolCall(id="c0", name="ret_zero", arguments={})).content == "0"
+    assert registry.execute(ToolCall(id="c1", name="ret_false", arguments={})).content == "false"
+    assert registry.execute(ToolCall(id="c2", name="ret_empty_str", arguments={})).content == ""
+
+    res_circ = registry.execute(ToolCall(id="c3", name="ret_circular", arguments={}))
+    assert res_circ.success is True
+    assert res_circ.content == str(res_circ.raw_output)
+
+
+def test_extra_hallucinated_arguments_ignored() -> None:
+    @tool
+    def greet(name: str) -> str:
+        return f"Hello, {name}!"
+
+    registry = ToolRegistry([greet])
+    call = ToolCall(
+        id="c_extra",
+        name="greet",
+        arguments={"name": "Bob", "hallucinated": 123, "extra_flag": True},
+    )
+    res = registry.execute(call)
+    assert res.success is True
+    assert res.content == "Hello, Bob!"
+
+
+def test_registry_init_duplicate_raises_and_list_tools() -> None:
+    @tool
+    def alpha() -> str:
+        return "a"
+
+    @tool(name="alpha")
+    def alpha_dup() -> str:
+        return "a2"
+
+    @tool
+    def beta() -> str:
+        return "b"
+
+    with pytest.raises(ToolError, match="already registered"):
+        ToolRegistry([alpha, alpha_dup])
+
+    registry = ToolRegistry([alpha, beta])
+    listed = registry.list_tools()
+    assert listed == [alpha, beta]

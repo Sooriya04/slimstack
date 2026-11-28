@@ -115,8 +115,13 @@ class Tool:
     def _build_schema(self) -> dict[str, Any]:
         try:
             sig = inspect.signature(self.func)
+            hint_target = (
+                self.func
+                if inspect.isfunction(self.func) or inspect.ismethod(self.func)
+                else getattr(self.func, "__call__", self.func)
+            )
             try:
-                hints = get_type_hints(self.func, include_extras=True)
+                hints = get_type_hints(hint_target, include_extras=True)
             except Exception:
                 hints = {}
 
