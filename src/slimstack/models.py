@@ -120,7 +120,9 @@ class Model:
                 return None
         return None
 
-    def _parse_response(self, data: dict[str, Any]) -> ModelResponse:
+    def _parse_response(self, data: Any) -> ModelResponse:
+        if not isinstance(data, dict):
+            raise ModelError(f"Expected dict response from provider, got {type(data).__name__}")
         choices = data.get("choices")
         if not choices or not isinstance(choices, list):
             raise ModelError("Provider response contains no choices.")

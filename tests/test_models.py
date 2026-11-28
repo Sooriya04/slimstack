@@ -361,3 +361,16 @@ def test_model_name_and_alias() -> None:
         Model()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", [[], "oops", None, 42])
+async def test_non_dict_provider_response_raises_model_error(payload: Any) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=json.dumps(payload))
+
+    client = _make_mock_client(handler)
+    model = Model(model_name="gpt-4o", client=client)
+
+    with pytest.raises(ModelError, match="Expected dict response from provider"):
+        await model.agenerate([Message(role="user", content="Hi")])
+
+
