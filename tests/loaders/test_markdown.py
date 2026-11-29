@@ -207,3 +207,31 @@ def test_markdown_loader_encoding_error_handling(tmp_path: Path) -> None:
     docs = replace_loader.load(md_file)
     assert len(docs) == 1
     assert "\ufffd" in docs[0].content
+
+
+def test_markdown_loader_public_api_imports() -> None:
+    # Test both flat root and loaders package exports
+    from slimstack import MarkdownLoader as RootML
+    from slimstack.loaders import MarkdownLoader as LoaderML
+
+    assert RootML is MarkdownLoader
+    assert LoaderML is MarkdownLoader
+
+
+def test_markdown_loader_init_configuration() -> None:
+    loader = MarkdownLoader(encoding="latin-1", errors="ignore", max_bytes=5000)
+    assert loader.encoding == "latin-1"
+    assert loader.errors == "ignore"
+    assert loader.max_bytes == 5000
+
+
+def test_markdown_loader_pure_cr_newlines(tmp_path: Path) -> None:
+    md_file = tmp_path / "mac_cr.md"
+    raw_bytes = b"# Heading 1\rLine 2\rLine 3\r"
+    md_file.write_bytes(raw_bytes)
+
+    loader = MarkdownLoader()
+    docs = loader.load(md_file)
+    assert len(docs) == 1
+    assert docs[0].content == "# Heading 1\rLine 2\rLine 3\r"
+
