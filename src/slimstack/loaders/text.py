@@ -23,6 +23,15 @@ class TextLoader:
         self.errors = errors
         self.max_bytes = max_bytes
 
+    def _read_file(self, path: Path) -> str:
+        """Read and decode file contents, wrapping UnicodeDecodeError with context."""
+        try:
+            return path.read_text(encoding=self.encoding, errors=self.errors)
+        except UnicodeDecodeError as exc:
+            raise ValueError(
+                f"Failed to decode '{path.name}' using encoding '{self.encoding}': {exc}"
+            ) from exc
+
     def lazy_load(self, source: str | Path) -> Iterator[Document]:
         """Lazily load text from a file path and yield Document instances."""
         path = Path(source)
@@ -39,12 +48,7 @@ class TextLoader:
                 f"File '{path}' exceeds max_bytes limit of {self.max_bytes} bytes (file size: {size_bytes} bytes)"
             )
 
-        try:
-            text = path.read_text(encoding=self.encoding, errors=self.errors)
-        except UnicodeDecodeError as exc:
-            raise ValueError(
-                f"Failed to decode '{path.name}' using encoding '{self.encoding}': {exc}"
-            ) from exc
+        text = self._read_file(path)
 
         yield Document(
             content=text,

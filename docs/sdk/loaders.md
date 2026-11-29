@@ -49,27 +49,24 @@ print("Metadata:", docs[0].metadata)
 
 ---
 
-### `MarkdownLoader(encoding="utf-8-sig", errors="strict", max_bytes=None, *, split_by_headers=False, extract_frontmatter=True)`
+### `MarkdownLoader(encoding="utf-8-sig", errors="strict", max_bytes=None)`
 
-Subclass of `TextLoader` that adds YAML frontmatter extraction and optional header-aware section splitting.
+Subclass of `TextLoader` that loads Markdown files verbatim into `Document` objects, preserving exact markdown syntax, frontmatter, code blocks, tables, and line endings (CRLF, LF, CR) using `newline=""` file reading.
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `encoding` | `str` | `"utf-8-sig"` | Character encoding used to read the file. Automatically strips leading UTF-8 BOM (`\ufeff`). |
 | `errors` | `str` | `"strict"` | Encoding error handling scheme (e.g. `"strict"`, `"replace"`, `"ignore"`). |
-| `max_bytes` | `int \| None` | `None` | Optional file size ceiling in bytes. |
-| `split_by_headers` | `bool` | `False` | When True, splits the markdown file into sections based on `#` headings and populates `header` and `header_level` in metadata. Preserves `#` comments inside code fences. |
-| `extract_frontmatter` | `bool` | `True` | When True, parses YAML frontmatter at line 0 into `doc.metadata` and strips it from `doc.content`. |
+| `max_bytes` | `int \| None` | `None` | Optional file size ceiling in bytes. If `size_bytes > max_bytes`, raises `ValueError`. |
 
 #### Example Usage
 
 ```python
 from slimstack.loaders import MarkdownLoader
 
-loader = MarkdownLoader(split_by_headers=True, extract_frontmatter=True)
-docs = loader.load("docs/guide.md")
+loader = MarkdownLoader()
+docs = loader.load("docs/architecture.md")
 
-for doc in docs:
-    header = doc.metadata.get("header", "Preamble")
-    print(f"[{header}] {doc.content[:50]}...")
+print(f"Loaded: {docs[0].metadata['file_name']}")
+print("Raw Markdown:\n", docs[0].content)
 ```
