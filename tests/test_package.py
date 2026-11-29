@@ -12,6 +12,7 @@ def test_version_and_exports() -> None:
     assert "ToolRegistry" in slimstack.__all__
     assert "ToolResult" in slimstack.__all__
     assert "TextLoader" in slimstack.__all__
+    assert "MarkdownLoader" in slimstack.__all__
     assert "Agent" in slimstack.__all__
     assert "AgentResult" in slimstack.__all__
     assert "run_agent" in slimstack.__all__
@@ -21,6 +22,7 @@ def test_version_and_exports() -> None:
     assert slimstack.Agent is not None
     assert slimstack.run_agent is not None
     assert slimstack.TextLoader is not None
+    assert slimstack.MarkdownLoader is not None
     assert slimstack.tool is not None
     assert slimstack.ToolRegistry is not None
     assert issubclass(slimstack.ModelError, Exception)

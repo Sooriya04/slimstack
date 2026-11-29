@@ -46,3 +46,30 @@ print("Metadata:", docs[0].metadata)
 
 - **`load(source: str | Path) -> list[Document]`**
   Calls `list(self.lazy_load(source))` to return all documents in memory.
+
+---
+
+### `MarkdownLoader(encoding="utf-8-sig", errors="strict", max_bytes=None, *, split_by_headers=False, extract_frontmatter=True)`
+
+Subclass of `TextLoader` that adds YAML frontmatter extraction and optional header-aware section splitting.
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `encoding` | `str` | `"utf-8-sig"` | Character encoding used to read the file. Automatically strips leading UTF-8 BOM (`\ufeff`). |
+| `errors` | `str` | `"strict"` | Encoding error handling scheme (e.g. `"strict"`, `"replace"`, `"ignore"`). |
+| `max_bytes` | `int \| None` | `None` | Optional file size ceiling in bytes. |
+| `split_by_headers` | `bool` | `False` | When True, splits the markdown file into sections based on `#` headings and populates `header` and `header_level` in metadata. Preserves `#` comments inside code fences. |
+| `extract_frontmatter` | `bool` | `True` | When True, parses YAML frontmatter at line 0 into `doc.metadata` and strips it from `doc.content`. |
+
+#### Example Usage
+
+```python
+from slimstack.loaders import MarkdownLoader
+
+loader = MarkdownLoader(split_by_headers=True, extract_frontmatter=True)
+docs = loader.load("docs/guide.md")
+
+for doc in docs:
+    header = doc.metadata.get("header", "Preamble")
+    print(f"[{header}] {doc.content[:50]}...")
+```
