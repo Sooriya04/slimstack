@@ -171,8 +171,10 @@ def test_pdf_loader_corrupted_file_error(tmp_path: Path) -> None:
     corrupted_path.write_bytes(b"This is completely invalid PDF header content")
 
     loader = PDFLoader()
-    with pytest.raises(ValueError, match="Failed to read or parse PDF 'corrupted.pdf'"):
+    with pytest.raises(ValueError, match="Failed to read or parse PDF 'corrupted.pdf'") as exc_info:
         loader.load(corrupted_path)
+    # Verify exception chaining
+    assert exc_info.value.__cause__ is not None
 
 
 def test_pdf_loader_empty_file_error(tmp_path: Path) -> None:
@@ -180,8 +182,61 @@ def test_pdf_loader_empty_file_error(tmp_path: Path) -> None:
     empty_path.write_bytes(b"")
 
     loader = PDFLoader()
-    with pytest.raises(ValueError, match="Failed to read or parse PDF 'empty.pdf'"):
+    with pytest.raises(ValueError, match="Failed to read or parse PDF 'empty.pdf'") as exc_info:
         loader.load(empty_path)
+    # Verify exception chaining
+    assert exc_info.value.__cause__ is not None
+
+
+def test_pdf_loader_zero_page_pdf(tmp_path: Path) -> None:
+    zero_page_path = tmp_path / "zero_pages.pdf"
+    writer = pypdf.PdfWriter()
+    with zero_page_path.open("wb") as f:
+        writer.write(f)
+
+    loader = PDFLoader()
+    docs = loader.load(zero_page_path)
+    assert docs == []
+
+
+def test_pdf_loader_non_regular_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    dummy_file = tmp_path / "dummy.pdf"
+    dummy_file.write_bytes(b"dummy")
+
+    loader = PDFLoader()
+    monkeypatch.setattr(Path, "is_file", lambda self: False)
+    with pytest.raises(ValueError, match="Source is not a regular file"):
+        loader.load(dummy_file)
+
+
+def test_pdf_loader_page_extraction_failure_falls_back_to_empty_string(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pdf_path = tmp_path / "flaky_extract.pdf"
+    _create_pdf_with_text(pdf_path, ["Working text", "Fail text"])
+
+    # Monkeypatch extract_text on PageObject to raise an unexpected error on page 2
+    original_extract_text = pypdf.PageObject.extract_text
+
+    def mock_extract(self: pypdf.PageObject, *args: object, **kwargs: object) -> str:
+        text = original_extract_text(self, *args, **kwargs)
+        if text == "Fail text":
+            raise RuntimeError("Unexpected malformed font glyph failure")
+        return text
+
+    monkeypatch.setattr(pypdf.PageObject, "extract_text", mock_extract)
+
+    loader = PDFLoader()
+    docs = loader.load(pdf_path)
+
+    assert len(docs) == 2
+    assert docs[0].content == "Working text"
+    assert docs[0].metadata["page"] == 0
+    # Page with extraction failure safely returns empty string without crashing
+    assert docs[1].content == ""
+    assert docs[1].metadata["page"] == 1
+
 
 
 def test_pdf_loader_encrypted_without_password_raises(tmp_path: Path) -> None:
