@@ -63,22 +63,32 @@ class PDFLoader:
 
         return reader
 
+    def _extract_page_text(self, page: pypdf.PageObject) -> str:
+        """Extract text from an individual PDF page, returning empty string if unextractable."""
+        try:
+            return page.extract_text() or ""
+        except Exception:
+            return ""
+
     def lazy_load(self, source: str | Path) -> Iterator[Document]:
-        """Lazily validate, open, and yield Document instance(s)."""
+        """Lazily validate, open, and yield one Document per PDF page."""
         path, size_bytes = self._validate_path(source)
         reader = self._open_pdf(path)
         try:
             total_pages = len(reader.pages)
-            # Text extraction will be implemented in subsequent phase.
-            yield Document(
-                content="",
-                metadata={
-                    "source": str(path),
-                    "file_name": path.name,
-                    "size_bytes": size_bytes,
-                    "total_pages": total_pages,
-                },
-            )
+            for idx, page in enumerate(reader.pages):
+                text = self._extract_page_text(page)
+                yield Document(
+                    content=text,
+                    metadata={
+                        "source": str(path),
+                        "file_name": path.name,
+                        "page": idx,
+                        "page_number": idx + 1,
+                        "size_bytes": size_bytes,
+                        "total_pages": total_pages,
+                    },
+                )
         finally:
             reader.close()
 

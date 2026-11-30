@@ -1,9 +1,10 @@
-"""Tests for PDFLoader validation, safe opening, and encryption handling."""
+"""Tests for PDFLoader validation, safe opening, and page-by-page text extraction."""
 
 from collections.abc import Iterator
 from pathlib import Path
 
 import pypdf
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 import pytest
 
 from slimstack.loaders import PDFLoader, TextLoader
@@ -11,12 +12,42 @@ from slimstack.types.documents import Document
 
 
 def _create_sample_pdf(path: Path, num_pages: int = 1, password: str | None = None) -> None:
-    """Helper to generate a minimal valid PDF file."""
+    """Helper to generate a minimal valid PDF file with blank pages."""
     writer = pypdf.PdfWriter()
     for _ in range(num_pages):
         writer.add_blank_page(width=100, height=100)
     if password is not None:
         writer.encrypt(password)
+    with path.open("wb") as f:
+        writer.write(f)
+
+
+def _create_pdf_with_text(
+    path: Path,
+    pages_text: list[str],
+    password: str | None = None,
+) -> None:
+    """Helper to generate a multi-page PDF with explicit text per page."""
+    writer = pypdf.PdfWriter()
+    for text in pages_text:
+        page = writer.add_blank_page(width=200, height=200)
+        if text:
+            font_dict = DictionaryObject({
+                NameObject("/Type"): NameObject("/Font"),
+                NameObject("/Subtype"): NameObject("/Type1"),
+                NameObject("/BaseFont"): NameObject("/Helvetica"),
+            })
+            fonts = DictionaryObject({NameObject("/F1"): font_dict})
+            resources = DictionaryObject({NameObject("/Font"): fonts})
+            page[NameObject("/Resources")] = resources
+
+            stream = DecodedStreamObject()
+            stream.set_data(f"BT /F1 12 Tf 50 150 Td ({text}) Tj ET".encode("latin-1"))
+            page[NameObject("/Contents")] = stream
+
+    if password is not None:
+        writer.encrypt(password)
+
     with path.open("wb") as f:
         writer.write(f)
 
@@ -35,38 +66,69 @@ def test_pdf_loader_public_imports() -> None:
     assert PackagePDFLoader is PDFLoader
 
 
-def test_pdf_loader_valid_opening_and_metadata(tmp_path: Path) -> None:
-    pdf_path = tmp_path / "valid.pdf"
-    _create_sample_pdf(pdf_path, num_pages=3)
+def test_pdf_loader_page_by_page_text_and_ordering(tmp_path: Path) -> None:
+    pdf_path = tmp_path / "multipage.pdf"
+    pages_content = ["First Page Content", "Second Page Content", "Third Page Content"]
+    _create_pdf_with_text(pdf_path, pages_content)
 
     loader = PDFLoader()
     docs = loader.load(pdf_path)
 
-    assert len(docs) == 1
-    doc = docs[0]
-    assert isinstance(doc, Document)
-    assert doc.metadata["source"] == str(pdf_path)
-    assert doc.metadata["file_name"] == "valid.pdf"
-    assert doc.metadata["size_bytes"] == pdf_path.stat().st_size
-    assert doc.metadata["total_pages"] == 3
+    assert len(docs) == 3
+    for idx, (doc, expected_text) in enumerate(zip(docs, pages_content, strict=True)):
+        assert isinstance(doc, Document)
+        assert doc.content == expected_text
+        assert doc.metadata["source"] == str(pdf_path)
+        assert doc.metadata["file_name"] == "multipage.pdf"
+        assert doc.metadata["page"] == idx
+        assert doc.metadata["page_number"] == idx + 1
+        assert doc.metadata["total_pages"] == 3
+        assert doc.metadata["size_bytes"] == pdf_path.stat().st_size
 
 
-def test_pdf_loader_lazy_load_vs_load(tmp_path: Path) -> None:
-    pdf_path = tmp_path / "sample.pdf"
-    _create_sample_pdf(pdf_path, num_pages=2)
+def test_pdf_loader_handles_empty_pages_without_crashing(tmp_path: Path) -> None:
+    pdf_path = tmp_path / "with_empty.pdf"
+    pages_content = ["Intro text", "", "Conclusion text"]
+    _create_pdf_with_text(pdf_path, pages_content)
+
+    loader = PDFLoader()
+    docs = loader.load(pdf_path)
+
+    assert len(docs) == 3
+    assert docs[0].content == "Intro text"
+    assert docs[0].metadata["page"] == 0
+    assert docs[0].metadata["page_number"] == 1
+
+    # Empty page produces Document with empty content without crashing
+    assert docs[1].content == ""
+    assert docs[1].metadata["page"] == 1
+    assert docs[1].metadata["page_number"] == 2
+
+    assert docs[2].content == "Conclusion text"
+    assert docs[2].metadata["page"] == 2
+    assert docs[2].metadata["page_number"] == 3
+
+
+def test_pdf_loader_lazy_load_streaming_pages(tmp_path: Path) -> None:
+    pdf_path = tmp_path / "streaming.pdf"
+    _create_pdf_with_text(pdf_path, ["Page 1", "Page 2"])
 
     loader = PDFLoader()
     gen = loader.lazy_load(pdf_path)
     assert isinstance(gen, Iterator)
 
-    doc = next(gen)
-    assert doc.metadata["total_pages"] == 2
+    doc1 = next(gen)
+    assert doc1.content == "Page 1"
+    assert doc1.metadata["page"] == 0
+    assert doc1.metadata["page_number"] == 1
+
+    doc2 = next(gen)
+    assert doc2.content == "Page 2"
+    assert doc2.metadata["page"] == 1
+    assert doc2.metadata["page_number"] == 2
+
     with pytest.raises(StopIteration):
         next(gen)
-
-    doc_list = loader.load(pdf_path)
-    assert len(doc_list) == 1
-    assert doc_list[0] == doc
 
 
 def test_pdf_loader_missing_file_error(tmp_path: Path) -> None:
@@ -142,10 +204,13 @@ def test_pdf_loader_encrypted_with_wrong_password_raises(tmp_path: Path) -> None
 
 def test_pdf_loader_encrypted_with_correct_password(tmp_path: Path) -> None:
     encrypted_path = tmp_path / "protected.pdf"
-    _create_sample_pdf(encrypted_path, num_pages=2, password="supersecret")
+    _create_pdf_with_text(encrypted_path, ["Secret Page 1", "Secret Page 2"], password="supersecret")
 
     loader = PDFLoader(password="supersecret")
     docs = loader.load(encrypted_path)
 
-    assert len(docs) == 1
-    assert docs[0].metadata["total_pages"] == 2
+    assert len(docs) == 2
+    assert docs[0].content == "Secret Page 1"
+    assert docs[0].metadata["page"] == 0
+    assert docs[1].content == "Secret Page 2"
+    assert docs[1].metadata["page"] == 1

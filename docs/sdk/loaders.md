@@ -75,22 +75,34 @@ print("Raw Markdown:\n", docs[0].content)
 
 ### `PDFLoader(password=None, max_bytes=None)`
 
-Loader for PDF documents using `pypdf`. Handles path validation, pre-read file size guards, corrupted file rejection, and password-protected PDF decryption.
+Loader for PDF documents using `pypdf`. Extracts text page-by-page, generating one `Document` per page while preserving page ordering and handling empty/blank pages gracefully. Handles path validation, pre-read file size guards, corrupted file rejection, and password-protected PDF decryption.
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `password` | `str \| None` | `None` | Optional password for decrypting password-protected PDFs. |
 | `max_bytes` | `int \| None` | `None` | Optional file size ceiling in bytes. If `size_bytes > max_bytes`, raises `ValueError`. |
 
+#### Page Metadata
+Each returned `Document` includes:
+- `source`: Full file path.
+- `file_name`: PDF filename.
+- `page`: Zero-based page index (`0, 1, ...`).
+- `page_number`: One-based page number (`1, 2, ...`).
+- `size_bytes`: Total file size in bytes.
+- `total_pages`: Total page count of the PDF document.
+
 #### Example Usage
 
 ```python
 from slimstack.loaders import PDFLoader
 
-# Basic loading
+# Basic loading (one Document per page)
 loader = PDFLoader()
 docs = loader.load("docs/paper.pdf")
-print(f"Loaded {docs[0].metadata['file_name']}, total pages: {docs[0].metadata['total_pages']}")
+
+for doc in docs:
+    print(f"Page {doc.metadata['page_number']} of {doc.metadata['total_pages']}:")
+    print(doc.content[:100], "...")
 
 # Password-protected loading
 secure_loader = PDFLoader(password="mysecret")
