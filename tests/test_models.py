@@ -423,6 +423,23 @@ async def test_agenerate_malformed_provider_payload_raises_model_error(payload: 
 
 
 @pytest.mark.asyncio
+async def test_agenerate_invalid_message_validation_wrapped_in_model_error() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"role": "invalid_role", "content": "hello"}}]},
+        )
+
+    client = _make_mock_client(handler)
+    model = Model(model_name="gpt-4o", client=client)
+
+    with pytest.raises(ModelError, match="Invalid message format in provider response") as exc_info:
+        await model.agenerate([Message(role="user", content="Hi")])
+    assert exc_info.value.__cause__ is not None
+
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("raw_args", "expected_args"),
     [

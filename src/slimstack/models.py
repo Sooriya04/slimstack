@@ -7,6 +7,7 @@ import os
 from typing import Any, AsyncIterator
 
 import httpx
+from pydantic import ValidationError
 
 from slimstack.types.engine import ModelResponse, StreamChunk, Usage
 from slimstack.types.messages import Message, ToolCall
@@ -139,33 +140,36 @@ class Model:
         role = choice_msg.get("role", "assistant")
         content = choice_msg.get("content")
 
-        tool_calls: tuple[ToolCall, ...] | None = None
-        raw_tool_calls = choice_msg.get("tool_calls")
-        if raw_tool_calls and isinstance(raw_tool_calls, list):
-            parsed_calls: list[ToolCall] = []
-            for tc in raw_tool_calls:
-                if not isinstance(tc, dict):
-                    continue
-                tc_id = tc.get("id") or ""
-                fn = tc.get("function", {})
-                name = fn.get("name") or "" if isinstance(fn, dict) else ""
-                raw_args = fn.get("arguments", "{}") if isinstance(fn, dict) else "{}"
-                if isinstance(raw_args, str):
-                    try:
-                        parsed = json.loads(raw_args)
-                        arguments = parsed if isinstance(parsed, dict) else {"raw": parsed}
-                    except Exception:
+        try:
+            tool_calls: tuple[ToolCall, ...] | None = None
+            raw_tool_calls = choice_msg.get("tool_calls")
+            if raw_tool_calls and isinstance(raw_tool_calls, list):
+                parsed_calls: list[ToolCall] = []
+                for tc in raw_tool_calls:
+                    if not isinstance(tc, dict):
+                        continue
+                    tc_id = tc.get("id") or ""
+                    fn = tc.get("function", {})
+                    name = fn.get("name") or "" if isinstance(fn, dict) else ""
+                    raw_args = fn.get("arguments", "{}") if isinstance(fn, dict) else "{}"
+                    if isinstance(raw_args, str):
+                        try:
+                            parsed = json.loads(raw_args)
+                            arguments = parsed if isinstance(parsed, dict) else {"raw": parsed}
+                        except Exception:
+                            arguments = {"raw": raw_args}
+                    elif isinstance(raw_args, dict):
+                        arguments = raw_args
+                    else:
                         arguments = {"raw": raw_args}
-                elif isinstance(raw_args, dict):
-                    arguments = raw_args
-                else:
-                    arguments = {"raw": raw_args}
-                parsed_calls.append(ToolCall(id=tc_id, name=name, arguments=arguments))
-            tool_calls = tuple(parsed_calls) if parsed_calls else None
+                    parsed_calls.append(ToolCall(id=tc_id, name=name, arguments=arguments))
+                tool_calls = tuple(parsed_calls) if parsed_calls else None
 
-        message = Message(role=role, content=content, tool_calls=tool_calls)
-        usage = self._parse_usage(data.get("usage"))
-        return ModelResponse(message=message, usage=usage)
+            message = Message(role=role, content=content, tool_calls=tool_calls)
+            usage = self._parse_usage(data.get("usage"))
+            return ModelResponse(message=message, usage=usage)
+        except ValidationError as exc:
+            raise ModelError(f"Invalid message format in provider response: {exc}") from exc
 
     async def agenerate(
         self,
