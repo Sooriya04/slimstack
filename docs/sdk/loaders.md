@@ -70,3 +70,29 @@ docs = loader.load("docs/architecture.md")
 print(f"Loaded: {docs[0].metadata['file_name']}")
 print("Raw Markdown:\n", docs[0].content)
 ```
+
+---
+
+### `PDFLoader(password=None, max_bytes=None)`
+
+Loader for PDF documents using `pypdf`. Handles path validation, pre-read file size guards, corrupted file rejection, and password-protected PDF decryption.
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `password` | `str \| None` | `None` | Optional password for decrypting password-protected PDFs. |
+| `max_bytes` | `int \| None` | `None` | Optional file size ceiling in bytes. If `size_bytes > max_bytes`, raises `ValueError`. |
+
+#### Example Usage
+
+```python
+from slimstack.loaders import PDFLoader
+
+# Basic loading
+loader = PDFLoader()
+docs = loader.load("docs/paper.pdf")
+print(f"Loaded {docs[0].metadata['file_name']}, total pages: {docs[0].metadata['total_pages']}")
+
+# Password-protected loading
+secure_loader = PDFLoader(password="mysecret")
+secure_docs = secure_loader.load("docs/confidential.pdf")
+```
