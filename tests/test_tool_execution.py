@@ -367,3 +367,27 @@ def test_registry_init_duplicate_raises_and_list_tools() -> None:
     registry = ToolRegistry([alpha, beta])
     listed = registry.list_tools()
     assert listed == [alpha, beta]
+
+
+def test_tool_execution_with_nested_pydantic_model() -> None:
+    class Location(BaseModel):
+        lat: float
+        lng: float
+        label: str = "default"
+
+    @tool
+    def record_location(loc: Location) -> str:
+        assert isinstance(loc, Location)
+        return f"Recorded {loc.label} at ({loc.lat}, {loc.lng})"
+
+    registry = ToolRegistry([record_location])
+    call = ToolCall(
+        id="c_loc",
+        name="record_location",
+        arguments={"loc": {"lat": 52.52, "lng": 13.405, "label": "Berlin"}},
+    )
+    res = registry.execute(call)
+    assert res.success is True
+    assert res.content == "Recorded Berlin at (52.52, 13.405)"
+    assert res.raw_output == "Recorded Berlin at (52.52, 13.405)"
+

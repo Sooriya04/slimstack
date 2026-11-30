@@ -93,7 +93,7 @@ class Tool:
         if self._param_model is None:
             return args_dict
         validated = self._param_model(**args_dict)
-        return validated.model_dump()
+        return dict(validated)
 
     def call_with_kwargs(self, kwargs: dict[str, Any]) -> Any:
         """Call the underlying function, correctly binding positional-only arguments."""
