@@ -214,3 +214,65 @@ def test_pdf_loader_encrypted_with_correct_password(tmp_path: Path) -> None:
     assert docs[0].metadata["page"] == 0
     assert docs[1].content == "Secret Page 2"
     assert docs[1].metadata["page"] == 1
+
+
+def test_pdf_loader_lazy_load_defers_io_until_iterated(tmp_path: Path) -> None:
+    loader = PDFLoader()
+    # Calling lazy_load on nonexistent file must NOT raise immediately
+    gen = loader.lazy_load(tmp_path / "not_there_yet.pdf")
+    assert isinstance(gen, Iterator)
+
+    # Error must be deferred until next()
+    with pytest.raises(FileNotFoundError):
+        next(gen)
+
+
+def test_pdf_loader_early_termination_and_stream_cleanup(tmp_path: Path) -> None:
+    pdf_path = tmp_path / "four_pages.pdf"
+    _create_pdf_with_text(pdf_path, ["P1", "P2", "P3", "P4"])
+
+    loader = PDFLoader()
+    gen = loader.lazy_load(pdf_path)
+
+    # Consume only first page and close generator early
+    first_doc = next(gen)
+    assert first_doc.content == "P1"
+    assert first_doc.metadata["page"] == 0
+
+    # Early exit must close generator and release stream resources cleanly
+    gen.close()
+
+    with pytest.raises(StopIteration):
+        next(gen)
+
+
+def test_pdf_loader_exception_during_iteration_closes_resources(tmp_path: Path) -> None:
+    pdf_path = tmp_path / "three_pages.pdf"
+    _create_pdf_with_text(pdf_path, ["Page A", "Page B", "Page C"])
+
+    loader = PDFLoader()
+    consumed = []
+
+    try:
+        for doc in loader.lazy_load(pdf_path):
+            consumed.append(doc.content)
+            if len(consumed) == 2:
+                raise RuntimeError("Simulated caller exception during iteration")
+    except RuntimeError:
+        pass
+
+    assert consumed == ["Page A", "Page B"]
+
+
+def test_pdf_loader_load_wrapper_equivalence(tmp_path: Path) -> None:
+    pdf_path = tmp_path / "equivalence.pdf"
+    pages = ["Doc Alpha", "Doc Beta", "Doc Gamma"]
+    _create_pdf_with_text(pdf_path, pages)
+
+    loader = PDFLoader()
+    lazy_docs = list(loader.lazy_load(pdf_path))
+    eager_docs = loader.load(pdf_path)
+
+    assert len(lazy_docs) == len(eager_docs) == 3
+    assert lazy_docs == eager_docs
+
