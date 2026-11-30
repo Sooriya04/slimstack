@@ -223,6 +223,29 @@ def test_non_callable_target_raises_error() -> None:
         Tool("not_a_callable")  # type: ignore[arg-type]
 
 
+def test_tool_callable_object_and_partial_support() -> None:
+    import functools
+
+    class Multiplier:
+        def __call__(self, x: int) -> int:
+            return x * 3
+
+    t_callable = tool(Multiplier())
+    assert t_callable.name == "Multiplier"
+    assert "x" in t_callable.schema["function"]["parameters"]["properties"]
+    assert t_callable(5) == 15
+
+    def power(base: int, exp: int = 2) -> int:
+        return base ** exp
+
+    t_partial = tool(functools.partial(power, exp=3))
+    assert t_partial.name == "power"
+    assert "base" in t_partial.schema["function"]["parameters"]["properties"]
+    assert t_partial.schema["function"]["parameters"]["properties"]["exp"]["default"] == 3
+    assert t_partial(4) == 64
+
+
+
 def test_tool_unannotated_variadic_zero_arg_and_parens_decorator() -> None:
     @tool()
     def ping() -> str:

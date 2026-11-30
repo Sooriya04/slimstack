@@ -65,9 +65,20 @@ class Tool:
         functools.update_wrapper(self, func)
         self.func = func
         self.__wrapped__ = func
-        self.name = name or func.__name__
+        if name:
+            self.name = name
+        elif hasattr(func, "__name__"):
+            self.name = func.__name__
+        elif isinstance(func, functools.partial) and hasattr(func.func, "__name__"):
+            self.name = func.func.__name__
+        else:
+            self.name = type(func).__name__
 
-        raw_doc = func.__doc__ or ""
+        raw_doc = (
+            func.__doc__
+            or (func.func.__doc__ if isinstance(func, functools.partial) else "")
+            or ""
+        )
         cleaned_doc = inspect.cleandoc(raw_doc)
         self.description = description if description is not None else cleaned_doc
 
@@ -116,16 +127,20 @@ class Tool:
         try:
             sig = inspect.signature(self.func)
             hint_target = (
-                self.func
-                if inspect.isfunction(self.func) or inspect.ismethod(self.func)
-                else getattr(self.func, "__call__", self.func)
+                self.func.func
+                if isinstance(self.func, functools.partial)
+                else (
+                    self.func
+                    if inspect.isfunction(self.func) or inspect.ismethod(self.func)
+                    else getattr(self.func, "__call__", self.func)
+                )
             )
             try:
                 hints = get_type_hints(hint_target, include_extras=True)
             except Exception:
                 hints = {}
 
-            doc_params = _parse_docstring_params(self.func.__doc__ or "")
+            doc_params = _parse_docstring_params(self.description)
             fields: dict[str, Any] = {}
 
             for param_name, param in sig.parameters.items():
