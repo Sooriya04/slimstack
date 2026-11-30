@@ -29,3 +29,13 @@ def test_version_and_exports() -> None:
     assert slimstack.ToolRegistry is not None
     assert issubclass(slimstack.ModelError, Exception)
     assert issubclass(slimstack.ToolError, ValueError)
+
+
+def test_loaders_package_exports() -> None:
+    import slimstack.loaders as loaders
+    from slimstack.loaders import MarkdownLoader, PDFLoader, TextLoader
+
+    assert loaders.__all__ == ["MarkdownLoader", "PDFLoader", "TextLoader"]
+    assert TextLoader is slimstack.TextLoader
+    assert MarkdownLoader is slimstack.MarkdownLoader
+    assert PDFLoader is slimstack.PDFLoader
