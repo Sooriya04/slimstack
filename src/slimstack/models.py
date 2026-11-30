@@ -220,8 +220,8 @@ class Model:
         payload: dict[str, Any] = {
             "model": self.model_name,
             "messages": self._serialize_messages(messages),
-            "stream": True,
             **kwargs,
+            "stream": True,
         }
         if tools:
             payload["tools"] = tools
@@ -255,6 +255,16 @@ class Model:
 
                     if not isinstance(chunk_data, dict):
                         continue
+
+                    if "error" in chunk_data:
+                        err_val = chunk_data["error"]
+                        err_msg = (
+                            err_val.get("message", str(err_val))
+                            if isinstance(err_val, dict)
+                            else str(err_val)
+                        )
+                        sanitized_msg = self._sanitize(err_msg)
+                        raise ModelError(f"Streaming error from {self.base_url}: {sanitized_msg}")
 
                     choices = chunk_data.get("choices", [])
                     delta_content = ""

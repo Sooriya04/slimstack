@@ -624,4 +624,44 @@ async def test_model_async_context_manager() -> None:
     assert model._client.is_closed
 
 
+@pytest.mark.asyncio
+async def test_astream_midstream_server_error_event() -> None:
+    sse_body = (
+        b'data: {"choices": [{"delta": {"content": "Starting"}}]}\n\n'
+        b'data: {"error": {"message": "Rate limit exceeded"}}\n\n'
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=sse_body)
+
+    client = _make_mock_client(handler)
+    model = Model(model_name="gpt-4o", client=client)
+
+    chunks = []
+    with pytest.raises(ModelError, match="Streaming error from .* Rate limit exceeded"):
+        async for chunk in model.astream([Message(role="user", content="Hi")]):
+            chunks.append(chunk.delta)
+
+    assert chunks == ["Starting"]
+
+
+@pytest.mark.asyncio
+async def test_astream_forces_stream_true_overriding_kwargs() -> None:
+    recorded_payloads: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        recorded_payloads.append(json.loads(request.read()))
+        return httpx.Response(200, content=b'data: [DONE]\n\n')
+
+    client = _make_mock_client(handler)
+    model = Model(model_name="gpt-4o", client=client)
+
+    async for _ in model.astream([Message(role="user", content="Hi")], stream=False):
+        pass
+
+    assert len(recorded_payloads) == 1
+    assert recorded_payloads[0]["stream"] is True
+
+
+
 
