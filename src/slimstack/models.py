@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Any, AsyncIterator, Self
+from typing import Any, AsyncIterator
 
 import httpx
 
@@ -53,7 +53,7 @@ class Model:
         if not self._is_external_client and self._client is not None and not self._client.is_closed:
             await self._client.aclose()
 
-    async def __aenter__(self) -> Self:
+    async def __aenter__(self) -> Model:
         return self
 
     async def __aexit__(

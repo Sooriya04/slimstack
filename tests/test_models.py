@@ -599,3 +599,12 @@ async def test_auth_and_network_error_sanitization(monkeypatch: pytest.MonkeyPat
     assert "[REDACTED]" in str(exc_info.value)
 
 
+@pytest.mark.asyncio
+async def test_model_async_context_manager() -> None:
+    async with Model("test-model") as model:
+        assert isinstance(model, Model)
+        assert not model._client.is_closed
+    assert model._client.is_closed
+
+
+
