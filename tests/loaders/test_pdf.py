@@ -331,3 +331,51 @@ def test_pdf_loader_load_wrapper_equivalence(tmp_path: Path) -> None:
     assert len(lazy_docs) == len(eager_docs) == 3
     assert lazy_docs == eager_docs
 
+
+def test_pdf_loader_decrypt_failure_closes_reader_and_raises_value_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pdf_path = tmp_path / "enc.pdf"
+    _create_sample_pdf(pdf_path, num_pages=1, password="secret")
+
+    loader = PDFLoader(password="secret")
+    closed = False
+    original_close = pypdf.PdfReader.close
+
+    def mock_close(self: pypdf.PdfReader) -> None:
+        nonlocal closed
+        closed = True
+        original_close(self)
+
+    def mock_decrypt(self: pypdf.PdfReader, password: str) -> pypdf.PasswordType:
+        raise pypdf.errors.DependencyError("cryptography is required for AES")
+
+    monkeypatch.setattr(pypdf.PdfReader, "close", mock_close)
+    monkeypatch.setattr(pypdf.PdfReader, "decrypt", mock_decrypt)
+
+    with pytest.raises(ValueError, match="Failed to decrypt PDF 'enc.pdf'") as exc_info:
+        loader.load(pdf_path)
+
+    assert closed is True
+    assert isinstance(exc_info.value.__cause__, pypdf.errors.DependencyError)
+
+
+def test_pdf_loader_corrupted_page_tree_raises_value_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pdf_path = tmp_path / "corrupt_tree.pdf"
+    _create_sample_pdf(pdf_path, num_pages=1)
+
+    loader = PDFLoader()
+
+    def mock_pages(self: pypdf.PdfReader) -> list[pypdf.PageObject]:
+        raise pypdf.errors.PdfReadError("Broken /Pages catalog pointer")
+
+    monkeypatch.setattr(pypdf.PdfReader, "pages", property(mock_pages))
+
+    with pytest.raises(ValueError, match="Failed to parse pages in PDF 'corrupt_tree.pdf'") as exc_info:
+        loader.load(pdf_path)
+
+    assert isinstance(exc_info.value.__cause__, pypdf.errors.PdfReadError)
+
+

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
 
 import pypdf
 from pypdf.errors import PdfReadError, PyPdfError
@@ -56,7 +55,12 @@ class PDFLoader:
                 raise ValueError(
                     f"File '{path.name}' is password-protected. Provide a password to decrypt."
                 )
-            result = reader.decrypt(self.password)
+            try:
+                result = reader.decrypt(self.password)
+            except Exception as exc:
+                reader.close()
+                raise ValueError(f"Failed to decrypt PDF '{path.name}': {exc}") from exc
+
             if result == pypdf.PasswordType.NOT_DECRYPTED:
                 reader.close()
                 raise ValueError(f"Incorrect password for encrypted PDF '{path.name}'.")
@@ -75,8 +79,13 @@ class PDFLoader:
         path, size_bytes = self._validate_path(source)
         reader = self._open_pdf(path)
         try:
-            total_pages = len(reader.pages)
-            for idx, page in enumerate(reader.pages):
+            try:
+                pages = reader.pages
+                total_pages = len(pages)
+            except Exception as exc:
+                raise ValueError(f"Failed to parse pages in PDF '{path.name}': {exc}") from exc
+
+            for idx, page in enumerate(pages):
                 text = self._extract_page_text(page)
                 yield Document(
                     content=text,
