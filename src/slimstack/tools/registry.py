@@ -110,114 +110,88 @@ class ToolRegistry:
         """Return OpenAI-compatible JSON function schemas for all registered tools."""
         return [t.schema for t in self._tools.values()]
 
-    def execute(self, tool_call: ToolCall) -> ToolResult:
-        """Execute a ToolCall synchronously by resolving the tool name and validating arguments."""
+    @staticmethod
+    def _error_result(
+        tool_call: ToolCall,
+        content: str,
+        error: str | None = None,
+    ) -> ToolResult:
+        return ToolResult(
+            tool_call_id=tool_call.id,
+            name=tool_call.name,
+            content=content,
+            success=False,
+            error=content if error is None else error,
+            raw_output=None,
+        )
+
+    @staticmethod
+    def _success_result(tool_call: ToolCall, output: Any) -> ToolResult:
+        return ToolResult(
+            tool_call_id=tool_call.id,
+            name=tool_call.name,
+            content=_format_output(output),
+            success=True,
+            error=None,
+            raw_output=output,
+        )
+
+    def _prepare_call(
+        self,
+        tool_call: ToolCall,
+        *,
+        allow_async: bool,
+    ) -> tuple[Tool, dict[str, Any]] | ToolResult:
         t = self.get(tool_call.name)
         if t is None:
-            err_msg = f"Error: Tool '{tool_call.name}' is not registered."
-            return ToolResult(
-                tool_call_id=tool_call.id,
-                name=tool_call.name,
-                content=err_msg,
-                success=False,
-                error=err_msg,
-                raw_output=None,
+            return self._error_result(
+                tool_call,
+                f"Error: Tool '{tool_call.name}' is not registered.",
             )
-
-        if t.is_async:
-            err_msg = (
+        if not allow_async and t.is_async:
+            return self._error_result(
+                tool_call,
                 f"Error: Tool '{tool_call.name}' is asynchronous and cannot be executed "
-                "synchronously. Use aexecute() or run within an async Agent."
+                "synchronously. Use aexecute() or run within an async Agent.",
             )
-            return ToolResult(
-                tool_call_id=tool_call.id,
-                name=tool_call.name,
-                content=err_msg,
-                success=False,
-                error=err_msg,
-                raw_output=None,
-            )
-
         try:
             validated_kwargs = t.validate_arguments(tool_call.arguments)
         except Exception as exc:
-            err_msg = f"Error: Invalid arguments for tool '{tool_call.name}': {exc}"
-            return ToolResult(
-                tool_call_id=tool_call.id,
-                name=tool_call.name,
-                content=err_msg,
-                success=False,
+            return self._error_result(
+                tool_call,
+                f"Error: Invalid arguments for tool '{tool_call.name}': {exc}",
                 error=str(exc),
-                raw_output=None,
             )
+        return t, validated_kwargs
 
+    def execute(self, tool_call: ToolCall) -> ToolResult:
+        """Execute a ToolCall synchronously by resolving the tool name and validating arguments."""
+        prepared = self._prepare_call(tool_call, allow_async=False)
+        if isinstance(prepared, ToolResult):
+            return prepared
+        t, validated_kwargs = prepared
         try:
-            output = t.call_with_kwargs(validated_kwargs)
-            return ToolResult(
-                tool_call_id=tool_call.id,
-                name=tool_call.name,
-                content=_format_output(output),
-                success=True,
-                error=None,
-                raw_output=output,
-            )
+            return self._success_result(tool_call, t.call_with_kwargs(validated_kwargs))
         except Exception as exc:
-            err_msg = f"Error executing tool '{tool_call.name}': {exc}"
-            return ToolResult(
-                tool_call_id=tool_call.id,
-                name=tool_call.name,
-                content=err_msg,
-                success=False,
+            return self._error_result(
+                tool_call,
+                f"Error executing tool '{tool_call.name}': {exc}",
                 error=str(exc),
-                raw_output=None,
             )
 
     async def aexecute(self, tool_call: ToolCall) -> ToolResult:
         """Execute a ToolCall asynchronously (supports both sync and async tools)."""
-        t = self.get(tool_call.name)
-        if t is None:
-            err_msg = f"Error: Tool '{tool_call.name}' is not registered."
-            return ToolResult(
-                tool_call_id=tool_call.id,
-                name=tool_call.name,
-                content=err_msg,
-                success=False,
-                error=err_msg,
-                raw_output=None,
-            )
-
+        prepared = self._prepare_call(tool_call, allow_async=True)
+        if isinstance(prepared, ToolResult):
+            return prepared
+        t, validated_kwargs = prepared
         try:
-            validated_kwargs = t.validate_arguments(tool_call.arguments)
+            return self._success_result(tool_call, await t.acall_with_kwargs(validated_kwargs))
         except Exception as exc:
-            err_msg = f"Error: Invalid arguments for tool '{tool_call.name}': {exc}"
-            return ToolResult(
-                tool_call_id=tool_call.id,
-                name=tool_call.name,
-                content=err_msg,
-                success=False,
+            return self._error_result(
+                tool_call,
+                f"Error executing tool '{tool_call.name}': {exc}",
                 error=str(exc),
-                raw_output=None,
-            )
-
-        try:
-            output = await t.acall_with_kwargs(validated_kwargs)
-            return ToolResult(
-                tool_call_id=tool_call.id,
-                name=tool_call.name,
-                content=_format_output(output),
-                success=True,
-                error=None,
-                raw_output=output,
-            )
-        except Exception as exc:
-            err_msg = f"Error executing tool '{tool_call.name}': {exc}"
-            return ToolResult(
-                tool_call_id=tool_call.id,
-                name=tool_call.name,
-                content=err_msg,
-                success=False,
-                error=str(exc),
-                raw_output=None,
             )
 
     def execute_to_message(self, tool_call: ToolCall) -> Message:
