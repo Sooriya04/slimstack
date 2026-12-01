@@ -112,14 +112,11 @@ class Model:
             not isinstance(v, bool) and isinstance(v, int) and v >= 0
             for v in (p_tokens, c_tokens, t_tokens)
         ):
-            try:
-                return Usage(
-                    prompt_tokens=p_tokens,
-                    completion_tokens=c_tokens,
-                    total_tokens=t_tokens,
-                )
-            except Exception:
-                return None
+            return Usage(
+                prompt_tokens=p_tokens,
+                completion_tokens=c_tokens,
+                total_tokens=t_tokens,
+            )
         return None
 
     def _parse_response(self, data: Any) -> ModelResponse:

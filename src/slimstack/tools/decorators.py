@@ -122,10 +122,7 @@ class Tool:
 
     def validate_arguments(self, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
         """Validate and coerce arguments dictionary using the reflected parameter schema."""
-        args_dict = arguments or {}
-        if self._param_model is None:
-            return args_dict
-        validated = self._param_model(**args_dict)
+        validated = self._param_model(**(arguments or {}))
         return dict(validated)
 
     def call_with_kwargs(self, kwargs: dict[str, Any]) -> Any:
