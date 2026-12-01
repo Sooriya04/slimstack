@@ -8,6 +8,7 @@ from pathlib import Path
 import pypdf
 from pypdf.errors import PdfReadError, PyPdfError
 
+from slimstack.loaders._utils import validate_file, validate_max_bytes
 from slimstack.types.documents import Document
 
 
@@ -19,28 +20,9 @@ class PDFLoader:
         password: str | None = None,
         max_bytes: int | None = None,
     ) -> None:
-        if max_bytes is not None and max_bytes < 0:
-            raise ValueError(f"max_bytes cannot be negative, got {max_bytes}")
+        validate_max_bytes(max_bytes)
         self.password = password
         self.max_bytes = max_bytes
-
-    def _validate_path(self, source: str | Path) -> tuple[Path, int]:
-        """Validate path existence, regular-file status, and size limits."""
-        path = Path(source)
-        if not path.exists():
-            raise FileNotFoundError(f"File not found: {path}")
-        if path.is_dir():
-            raise IsADirectoryError(f"Expected a regular file, but found a directory: {path}")
-        if not path.is_file():
-            raise ValueError(f"Source is not a regular file: {path}")
-
-        size_bytes = path.stat().st_size
-        if self.max_bytes is not None and size_bytes > self.max_bytes:
-            raise ValueError(
-                f"File '{path}' exceeds max_bytes limit of {self.max_bytes} bytes "
-                f"(file size: {size_bytes} bytes)"
-            )
-        return path, size_bytes
 
     def _open_pdf(self, path: Path) -> pypdf.PdfReader:
         """Safely open, validate, and decrypt a PDF file."""
@@ -76,7 +58,7 @@ class PDFLoader:
 
     def lazy_load(self, source: str | Path) -> Iterator[Document]:
         """Lazily validate, open, and yield one Document per PDF page."""
-        path, size_bytes = self._validate_path(source)
+        path, size_bytes = validate_file(source, self.max_bytes)
         reader = self._open_pdf(path)
         try:
             try:
