@@ -337,7 +337,7 @@ def test_stringified_unresolvable_hint_falls_back_gracefully() -> None:
     wrapped = Tool(forward_ref_tool)
     props = wrapped.schema["function"]["parameters"]["properties"]
     assert "item" in props
-    assert "count" in props
+    assert props["count"]["type"] == "integer"
     assert wrapped.validate_arguments({"item": "ok"}) == {"item": "ok", "count": 1}
 
 

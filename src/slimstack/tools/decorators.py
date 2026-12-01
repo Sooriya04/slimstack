@@ -50,6 +50,28 @@ def _parse_docstring_params(doc: str) -> dict[str, str]:
     return param_docs
 
 
+def _resolve_type_hints(target: Any) -> dict[str, Any]:
+    """Resolve type hints, falling back per-parameter so one bad hint doesn't wipe others."""
+    try:
+        return get_type_hints(target, include_extras=True)
+    except Exception:
+        raw = getattr(target, "__annotations__", None)
+        if not isinstance(raw, dict):
+            return {}
+        func_obj = getattr(target, "__func__", target)
+        globalns = getattr(func_obj, "__globals__", {})
+        resolved: dict[str, Any] = {}
+        for name, ann in raw.items():
+            if not isinstance(ann, str):
+                resolved[name] = ann
+                continue
+            try:
+                resolved[name] = eval(ann, globalns)  # noqa: S307
+            except Exception:
+                resolved[name] = Any
+        return resolved
+
+
 class Tool:
     """A callable tool wrapper that reflects an OpenAI-compatible JSON schema."""
 
@@ -135,10 +157,7 @@ class Tool:
                     else getattr(self.func, "__call__", self.func)
                 )
             )
-            try:
-                hints = get_type_hints(hint_target, include_extras=True)
-            except Exception:
-                hints = {}
+            hints = _resolve_type_hints(hint_target)
 
             doc_params = _parse_docstring_params(self.description)
             fields: dict[str, Any] = {}
