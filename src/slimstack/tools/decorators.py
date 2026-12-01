@@ -159,12 +159,19 @@ class Tool:
                 if get_origin(ann) is Annotated:
                     args = get_args(ann)
                     base_type = args[0]
+                    remaining_extras: list[Any] = []
                     for extra in args[1:]:
                         if isinstance(extra, FieldInfo):
                             field_infos.append(extra)
                         elif isinstance(extra, str):
                             desc = extra
-                    ann = base_type
+                        else:
+                            remaining_extras.append(extra)
+                    ann = (
+                        Annotated[(base_type, *remaining_extras)]  # type: ignore[misc]
+                        if remaining_extras
+                        else base_type
+                    )
 
                 if field_infos:
                     field_info: Any = (

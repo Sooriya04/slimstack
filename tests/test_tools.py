@@ -362,3 +362,25 @@ def test_callable_instance_and_positional_only_defaults() -> None:
     validated = pos_tool.validate_arguments({"b": 99})
     assert validated == {"a": 1, "b": 99}
     assert pos_tool.call_with_kwargs(validated) == (1, 99)
+
+
+def test_annotated_preserves_validators_and_constraints() -> None:
+    from annotated_types import Gt
+    from pydantic import AfterValidator, ValidationError
+
+    @tool
+    def process(
+        count: Annotated[int, Gt(0), "Positive count"],
+        tag: Annotated[str, AfterValidator(lambda v: v.strip().upper()), Field(description="Tag")],
+    ) -> str:
+        return f"{tag}:{count}"
+
+    props = process.schema["function"]["parameters"]["properties"]
+    assert props["count"]["exclusiveMinimum"] == 0
+    assert props["count"]["description"] == "Positive count"
+    assert props["tag"]["description"] == "Tag"
+
+    assert process.validate_arguments({"count": 3, "tag": " ok "}) == {"count": 3, "tag": "OK"}
+
+    with pytest.raises(ValidationError):
+        process.validate_arguments({"count": 0, "tag": "ok"})
