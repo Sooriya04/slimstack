@@ -26,6 +26,7 @@ class OpenAIEmbeddings(_AsyncHTTPClientMixin):
         api_key: str | None = None,
         base_url: str = "https://api.openai.com/v1",
         dimensions: int | None = None,
+        batch_size: int | None = None,
         timeout: float | httpx.Timeout | None = 30.0,
         client: httpx.AsyncClient | None = None,
     ) -> None:
@@ -33,12 +34,15 @@ class OpenAIEmbeddings(_AsyncHTTPClientMixin):
             raise ValueError("A non-empty model name must be provided.")
         if dimensions is not None and (isinstance(dimensions, bool) or dimensions <= 0):
             raise ValueError("dimensions must be a positive integer.")
+        if batch_size is not None and (isinstance(batch_size, bool) or batch_size <= 0):
+            raise ValueError("batch_size must be a positive integer.")
 
         self.model = model.strip()
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key if api_key is not None else os.environ.get("OPENAI_API_KEY")
         self._dimensions = dimensions
         self._explicit_dimensions = dimensions is not None
+        self.batch_size = batch_size
         self.timeout = timeout
         self._is_external_client = client is not None
         self._client = client or httpx.AsyncClient(timeout=timeout)
@@ -123,4 +127,11 @@ class OpenAIEmbeddings(_AsyncHTTPClientMixin):
         validated = _validate_texts(texts)
         if not validated:
             return []
-        return await self._request_embeddings(validated)
+        if self.batch_size is None or len(validated) <= self.batch_size:
+            return await self._request_embeddings(validated)
+
+        results: list[list[float]] = []
+        for start in range(0, len(validated), self.batch_size):
+            batch = validated[start : start + self.batch_size]
+            results.extend(await self._request_embeddings(batch))
+        return results
