@@ -13,6 +13,7 @@ dependencies = [
     "httpx>=0.28.1",
     "pydantic>=2.14.0",
     "pypdf>=7.2.0",
+    "uuid6>=2025.0.1",
 ]
 authors = [
     { name = "Sooriya" },

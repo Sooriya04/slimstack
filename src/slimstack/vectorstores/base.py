@@ -5,9 +5,9 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal, Protocol, runtime_checkable
-from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from uuid6 import uuid7
 
 SimilarityMetric = Literal["cosine", "dot", "euclidean"]
 _VALID_METRICS: frozenset[str] = frozenset({"cosine", "dot", "euclidean"})
@@ -41,7 +41,7 @@ class VectorRecord(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    id: str = Field(default_factory=lambda: str(uuid4()))
+    id: str = Field(default_factory=lambda: str(uuid7()))
     vector: list[float]
     text: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
