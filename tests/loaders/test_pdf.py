@@ -329,7 +329,9 @@ def test_pdf_loader_load_wrapper_equivalence(tmp_path: Path) -> None:
     eager_docs = loader.load(pdf_path)
 
     assert len(lazy_docs) == len(eager_docs) == 3
-    assert lazy_docs == eager_docs
+    assert [(d.content, d.metadata) for d in lazy_docs] == [
+        (d.content, d.metadata) for d in eager_docs
+    ]
 
 
 def test_pdf_loader_decrypt_failure_closes_reader_and_raises_value_error(

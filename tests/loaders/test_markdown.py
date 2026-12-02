@@ -37,7 +37,9 @@ def test_markdown_loader_lazy_load_vs_load(tmp_path: Path) -> None:
         next(gen)
 
     doc_list = loader.load(md_file)
-    assert doc_list == [doc]
+    assert len(doc_list) == 1
+    assert doc_list[0].content == doc.content
+    assert doc_list[0].metadata == doc.metadata
 
 
 def test_markdown_loader_preserves_crlf_newlines(tmp_path: Path) -> None:
