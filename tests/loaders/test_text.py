@@ -36,7 +36,8 @@ def test_text_loader_lazy_load_vs_load(tmp_path: Path) -> None:
     doc_list = loader.load(test_file)
     assert isinstance(doc_list, list)
     assert len(doc_list) == 1
-    assert doc_list[0] == first_doc
+    assert doc_list[0].content == first_doc.content
+    assert doc_list[0].metadata == first_doc.metadata
 
 
 def test_text_loader_str_source_input(tmp_path: Path) -> None:

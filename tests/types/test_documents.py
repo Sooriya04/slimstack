@@ -1,8 +1,11 @@
 """Unit tests for Document and Chunk contracts in slimstack.types."""
 
+from uuid import UUID
+
 import pytest
 from pydantic import ValidationError
 
+import slimstack
 from slimstack.types import Chunk, Document
 
 
@@ -183,3 +186,47 @@ def test_empty_content_and_chunk_int_embedding_coercion() -> None:
 
     chunk_empty_emb = Chunk(id="c_empty", doc_id="d1", content="", embedding=[])
     assert chunk_empty_emb.embedding == []
+
+
+def test_document_uuid_generation_uniqueness_and_explicit_id() -> None:
+    """Verify Document auto-generates unique UUIDs, supports explicit IDs, and freezes id."""
+    doc1 = Document(content="First")
+    doc2 = Document(content="Second")
+
+    parsed1 = UUID(doc1.id)
+    parsed2 = UUID(doc2.id)
+    assert parsed1.version == 4
+    assert parsed2.version == 4
+    assert doc1.id != doc2.id
+
+    explicit = Document(id="doc-custom-123", content="Explicit")
+    assert explicit.id == "doc-custom-123"
+
+    with pytest.raises(ValidationError):
+        explicit.id = "mutated-id"  # type: ignore[misc]
+
+
+def test_chunk_parent_reference_and_metadata_isolation() -> None:
+    """Verify Chunk.doc_id references Document.id and chunk metadata is isolated."""
+    doc = Document(content="Parent text", metadata={"source": "notes.txt"})
+    chunk = Chunk(
+        id="chk-1",
+        doc_id=doc.id,
+        content="Parent",
+        metadata=doc.metadata,
+    )
+
+    assert chunk.doc_id == doc.id
+    assert chunk.metadata == {"source": "notes.txt"}
+    assert chunk.metadata is not doc.metadata
+
+    chunk.metadata["chunk_index"] = 0
+    assert "chunk_index" not in doc.metadata
+
+
+def test_root_level_document_and_chunk_exports() -> None:
+    """Verify Document and Chunk are exported at the slimstack package root."""
+    assert slimstack.Document is Document
+    assert slimstack.Chunk is Chunk
+    assert "Document" in slimstack.__all__
+    assert "Chunk" in slimstack.__all__

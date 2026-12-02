@@ -4,9 +4,11 @@ Minimal, zero-dependency inference and agent primitives.
 """
 
 from slimstack.agents import Agent, AgentResult, run_agent
+from slimstack.chunkers import Chunker, RecursiveTextChunker
 from slimstack.loaders import MarkdownLoader, PDFLoader, TextLoader
 from slimstack.models import Model, ModelError
 from slimstack.tools import Tool, ToolError, ToolRegistry, ToolResult, tool
+from slimstack.types import Chunk, Document
 
 __version__ = "0.0.1"
 __author__ = "Sooriya"
@@ -14,10 +16,14 @@ __author__ = "Sooriya"
 __all__ = [
     "Agent",
     "AgentResult",
+    "Chunk",
+    "Chunker",
+    "Document",
     "MarkdownLoader",
     "Model",
     "ModelError",
     "PDFLoader",
+    "RecursiveTextChunker",
     "TextLoader",
     "Tool",
     "ToolError",

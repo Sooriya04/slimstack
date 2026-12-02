@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from typing import Any
+from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class Document(BaseModel):
@@ -12,6 +13,7 @@ class Document(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
+    id: str = Field(default_factory=lambda: str(uuid4()))
     content: str
     metadata: dict[str, Any] = Field(default_factory=dict)
 
@@ -26,3 +28,8 @@ class Chunk(BaseModel):
     content: str
     metadata: dict[str, Any] = Field(default_factory=dict)
     embedding: list[float] | None = None
+
+    @field_validator("metadata", mode="after")
+    @classmethod
+    def _copy_metadata(cls, value: dict[str, Any]) -> dict[str, Any]:
+        return dict(value)
