@@ -151,3 +151,17 @@ def test_empty_document_and_reserved_metadata_keys() -> None:
 
     with pytest.raises(ValueError, match="reserved chunker keys"):
         chunker.chunk(Document(content="# Hi", metadata={"start_char": 0}))
+
+
+def test_stale_heading_metadata_cleared_per_section() -> None:
+    doc = Document(
+        content="# Fresh H1\nBody text.",
+        metadata={"source": "doc.md", "h2": "stale-h2", "h3": "stale-h3"},
+    )
+    chunks = MarkdownChunker(chunk_size=200, chunk_overlap=0).chunk(doc)
+
+    assert len(chunks) == 1
+    assert chunks[0].metadata["source"] == "doc.md"
+    assert chunks[0].metadata["h1"] == "Fresh H1"
+    assert "h2" not in chunks[0].metadata
+    assert "h3" not in chunks[0].metadata

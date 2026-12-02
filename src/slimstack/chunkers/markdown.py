@@ -52,6 +52,8 @@ class MarkdownChunker:
                     start_char = sec_start + rel_start
                     end_char = sec_start + rel_end
                     meta = dict(doc.metadata)
+                    for key in ("h1", "h2", "h3"):
+                        meta.pop(key, None)
                     meta.update(headers)
                     meta.update(
                         {
@@ -85,10 +87,12 @@ class MarkdownChunker:
             line_no_nl = line.rstrip("\r\n")
 
             if fence_char is not None:
-                close_re = re.compile(rf"^[ ]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ ]*$")
-                if close_re.match(line_no_nl):
-                    fence_char = None
-                    fence_len = 0
+                stripped_left = line_no_nl.lstrip(" ")
+                if len(line_no_nl) - len(stripped_left) <= 3:
+                    marker_only = stripped_left.rstrip(" ")
+                    if len(marker_only) >= fence_len and set(marker_only) == {fence_char}:
+                        fence_char = None
+                        fence_len = 0
                 offset += len(line)
                 continue
 
