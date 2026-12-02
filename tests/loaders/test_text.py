@@ -32,7 +32,8 @@ def test_text_loader_lazy_load_vs_load(tmp_path: Path) -> None:
     doc_list = loader.load(test_file)
     assert isinstance(doc_list, list)
     assert len(doc_list) == 1
-    assert doc_list[0] == first_doc
+    assert doc_list[0].content == first_doc.content
+    assert doc_list[0].metadata == first_doc.metadata
 
 
 def test_text_loader_str_source_input(tmp_path: Path) -> None:
@@ -115,7 +116,8 @@ def test_text_loader_lazy_load_defers_io_until_iterated(tmp_path: Path) -> None:
 
     deferred_file.write_text("Deferred content", encoding="utf-8")
     doc = next(gen)
-    assert doc == Document(content="Deferred content", metadata={"source": str(deferred_file)})
+    assert doc.content == "Deferred content"
+    assert doc.metadata == {"source": str(deferred_file)}
 
     still_missing = tmp_path / "still_missing.txt"
     missing_gen = loader.lazy_load(still_missing)
