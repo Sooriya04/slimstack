@@ -8,6 +8,7 @@ from uuid import uuid4
 from slimstack.types.documents import Chunk, Document
 
 DEFAULT_SEPARATORS: tuple[str, ...] = ("\n\n", "\n", ". ", " ")
+RESERVED_METADATA_KEYS: frozenset[str] = frozenset({"chunk_index", "start_char", "end_char"})
 
 
 class RecursiveTextChunker:
@@ -37,6 +38,11 @@ class RecursiveTextChunker:
         docs = [documents] if isinstance(documents, Document) else documents
         chunks: list[Chunk] = []
         for doc in docs:
+            conflicting = RESERVED_METADATA_KEYS.intersection(doc.metadata)
+            if conflicting:
+                raise ValueError(
+                    f"Document metadata contains reserved chunker keys: {sorted(conflicting)}"
+                )
             spans = self._split_spans(doc.content)
             for idx, (start_char, end_char) in enumerate(spans):
                 meta = dict(doc.metadata)
