@@ -10,6 +10,13 @@ from slimstack.loaders import MarkdownLoader, PDFLoader, TextLoader
 from slimstack.models import Model, ModelError
 from slimstack.tools import Tool, ToolError, ToolRegistry, ToolResult, tool
 from slimstack.types import Chunk, Document
+from slimstack.vectorstores import (
+    InMemoryVectorStore,
+    SearchResult,
+    VectorRecord,
+    VectorStore,
+    VectorStoreError,
+)
 
 __version__ = "0.0.1"
 __author__ = "Sooriya"
@@ -22,6 +29,7 @@ __all__ = [
     "Document",
     "Embedder",
     "EmbeddingError",
+    "InMemoryVectorStore",
     "MarkdownChunker",
     "MarkdownLoader",
     "Model",
@@ -29,11 +37,15 @@ __all__ = [
     "OpenAIEmbeddings",
     "PDFLoader",
     "RecursiveTextChunker",
+    "SearchResult",
     "TextLoader",
     "Tool",
     "ToolError",
     "ToolRegistry",
     "ToolResult",
+    "VectorRecord",
+    "VectorStore",
+    "VectorStoreError",
     "run_agent",
     "tool",
     "__version__",
