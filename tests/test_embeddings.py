@@ -117,3 +117,39 @@ def test_validate_vectors_batch_and_mismatches() -> None:
         _validate_vectors([[0.1, 0.2], [0.1, 0.2, 0.3]], expected_count=2)
     with pytest.raises(EmbeddingError):
         _validate_vectors([[0.1, 0.2]], expected_count=1, expected_dimensions=3)
+
+
+class _CustomDynamicEmbedder:
+    def __init__(self) -> None:
+        self._dim: int | None = None
+
+    @property
+    def dimensions(self) -> int | None:
+        return self._dim
+
+    async def embed_query(self, text: str) -> list[float]:
+        vec = [float(len(text)), 1.0]
+        self._dim = len(vec)
+        return vec
+
+    async def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        vecs = [[float(len(t)), 0.0] for t in texts]
+        self._dim = len(vecs[0])
+        return vecs
+
+
+@pytest.mark.asyncio
+async def test_custom_embedder_extensibility_without_inheritance() -> None:
+    embedder: Embedder = _CustomDynamicEmbedder()
+    assert isinstance(embedder, Embedder)
+    assert embedder.dimensions is None
+
+    q_vec = await embedder.embed_query("hi")
+    assert q_vec == [2.0, 1.0]
+    assert embedder.dimensions == 2
+
+    d_vecs = await embedder.embed_documents(["hello", "world!"])
+    assert d_vecs == [[5.0, 0.0], [6.0, 0.0]]
+    assert await embedder.embed_documents([]) == []
