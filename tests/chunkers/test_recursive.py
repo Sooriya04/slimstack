@@ -3,7 +3,7 @@
 import pytest
 
 import slimstack
-from slimstack.chunkers import RecursiveTextChunker
+from slimstack.chunkers import Chunker, RecursiveTextChunker
 from slimstack.types import Chunk, Document
 
 
@@ -153,3 +153,13 @@ def test_overlapping_boundaries_across_chunks() -> None:
     for chunk in chunks:
         s, e = chunk.metadata["start_char"], chunk.metadata["end_char"]
         assert chunk.content == doc.content[s:e]
+
+
+def test_chunker_protocol_conformance_and_iterable_input() -> None:
+    chunker = RecursiveTextChunker(chunk_size=50, chunk_overlap=0)
+    assert isinstance(chunker, Chunker)
+    assert slimstack.Chunker is Chunker
+
+    docs = (Document(id=f"d{i}", content=f"Doc {i} text.") for i in range(2))
+    chunks = chunker.chunk(docs)
+    assert [c.doc_id for c in chunks] == ["d0", "d1"]

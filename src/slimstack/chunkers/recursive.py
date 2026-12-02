@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from uuid import uuid4
 
 from slimstack.types.documents import Chunk, Document
@@ -32,7 +32,7 @@ class RecursiveTextChunker:
         """Split raw text into chunks respecting chunk_size and separator priority."""
         return [text[start:end] for start, end in self._split_spans(text)]
 
-    def chunk(self, documents: Document | Sequence[Document]) -> list[Chunk]:
+    def chunk(self, documents: Document | Iterable[Document]) -> list[Chunk]:
         """Chunk one or more Documents independently into Chunk objects with offsets."""
         docs = [documents] if isinstance(documents, Document) else documents
         chunks: list[Chunk] = []
