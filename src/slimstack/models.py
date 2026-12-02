@@ -9,6 +9,7 @@ from typing import Any, AsyncIterator
 import httpx
 from pydantic import ValidationError
 
+from slimstack._http import _AsyncHTTPClientMixin
 from slimstack.types.engine import ModelResponse, StreamChunk, Usage
 from slimstack.types.messages import Message, ToolCall
 
@@ -21,7 +22,7 @@ class ModelError(Exception):
         self.status_code = status_code
 
 
-class Model:
+class Model(_AsyncHTTPClientMixin):
     """Unified client for OpenAI-compatible /v1/chat/completions endpoints.
 
     For high-throughput or long-running applications, pass a shared `httpx.AsyncClient`
@@ -48,33 +49,6 @@ class Model:
         self.timeout = timeout
         self._is_external_client = client is not None
         self._client = client or httpx.AsyncClient(timeout=timeout)
-
-    async def aclose(self) -> None:
-        """Close the underlying HTTP client if it was created internally."""
-        if not self._is_external_client and self._client is not None and not self._client.is_closed:
-            await self._client.aclose()
-
-    async def __aenter__(self) -> Model:
-        return self
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: Any,
-    ) -> None:
-        await self.aclose()
-
-    def _get_headers(self) -> dict[str, str]:
-        headers = {"Content-Type": "application/json"}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
-        return headers
-
-    def _sanitize(self, text: str) -> str:
-        if self.api_key and len(self.api_key.strip()) > 3 and self.api_key in text:
-            return text.replace(self.api_key, "[REDACTED]")
-        return text
 
     def _serialize_messages(self, messages: list[Message]) -> list[dict[str, Any]]:
         serialized: list[dict[str, Any]] = []

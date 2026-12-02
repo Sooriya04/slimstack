@@ -11,13 +11,15 @@
 3. **Code Budget & Style:** Keep the entire `src/slimstack/` implementation compact (~400–600 LOC total across modules), strictly type-annotated with `py.typed`, and free of metaclass hacks.
 4. **Zero Network I/O in Telemetry:** `callbacks.py` emits in-memory `RunEvent` objects via `contextvars` to registered local callbacks only. External trace shippers plug in via `register_callback(fn)` outside core.
 
-## Planned Module Layout
-- `core.py` — `Runnable[Input, Output]` ABC (`invoke`, `ainvoke`, `stream`, `astream`, `batch`, `abatch`), `|` and callable `__ror__` flattening into `Sequence`, `Parallel` (`ThreadPoolExecutor` / `asyncio.gather`), `Lambda`, `.with_retry()`, `.with_fallbacks()`.
-- `prompts.py` — `Prompt` formatter outputting OpenAI-compatible `list[dict[str, str]]`, clear `KeyError` on missing variables, `.partial(**kwargs)`.
-- `models.py` — `ChatModel` for OpenAI-compatible `/v1/chat/completions` (default `http://localhost:11434/v1`), sync/async + SSE streaming, `.bind_tools()`.
-- `parsers.py` — `StrParser` and `JsonParser[T]` (strips markdown code fences safely, optional Pydantic validation, raises `OutputParseError` preserving raw text).
-- `tools.py` — `@tool` decorator and `Tool` (`Runnable` subclass) generating OpenAI function schemas via Pydantic `TypeAdapter` and validating inputs on `invoke`.
-- `callbacks.py` — `contextvars`-based `TraceContext` (`trace_id`, `parent_run_id`, `dotted_order`) and Pydantic `RunEvent` emission to `register_callback(fn)`.
+## Module Layout
+- `_http.py` — Shared `_AsyncHTTPClientMixin` (`aclose`, `__aenter__`/`__aexit__`, `_get_headers`, `_sanitize`).
+- `models.py` — `Model` and `ModelError` for OpenAI-compatible `/v1/chat/completions` (sync/async + SSE streaming).
+- `agents.py` — `Agent`, `AgentResult`, and `run_agent` orchestration loop.
+- `embeddings/` — `Embedder` protocol, `EmbeddingError`, and `OpenAIEmbeddings` (`/v1/embeddings`).
+- `loaders/` — `TextLoader`, `MarkdownLoader`, `PDFLoader` producing `Document` instances.
+- `chunkers/` — `Chunker` protocol, `RecursiveTextChunker`, and `MarkdownChunker`.
+- `tools/` — `@tool` decorator, `Tool`, `ToolRegistry`, `ToolResult`, `ToolError`.
+- `types/` — Frozen Pydantic contracts (`Document`, `Chunk`, `Message`, `Role`, `ToolCall`, `Usage`, `ModelResponse`, `StreamChunk`).
 
 ## Testing Rules
 - All unit tests live in `tests/` (`test_core.py`, `test_prompts_parsers.py`, `test_models.py`, `test_tools_callbacks.py`).
