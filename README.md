@@ -53,6 +53,24 @@ SlimStack provides a minimal, async-first vector storage and similarity search i
 - **Validation & Filtering:** Enforces non-empty finite float vectors, locks `dimensions` on first insert if unset (rejecting mismatches atomically), and supports exact-match `metadata` filtering on `search(..., k=5, filter=...)`.
 - **Limitations:** `InMemoryVectorStore` performs $O(N \cdot D)$ linear scans with exact-match metadata filtering only; external vector database adapters are not included.
 
+## Retrieval
+
+SlimStack provides a minimal async `Retrieval` class composing `Embedder` and `VectorStore` without coupling to loaders, chunkers, or provider SDKs:
+
+- **Ingestion (`await retrieval.ingest(items)`):** Accepts `Document` and/or `Chunk` sequences, reuses precomputed `Chunk.embedding` values, batch-embeds remaining items in a single `embed_documents` call, and stores `VectorRecord`s via `VectorStore.add`.
+- **Search (`await retrieval.search(query, *, k=5, filter=None, score_threshold=None)`):** Embeds `query` via `embed_query`, queries `VectorStore.search`, optionally filters by `score >= score_threshold`, and returns frozen `RetrievedChunk` (`id`, `content`, `score`, `metadata`) objects.
+
+```python
+from slimstack import Document, InMemoryVectorStore, OpenAIEmbeddings, Retrieval
+
+embedder = OpenAIEmbeddings(api_key="...", model="text-embedding-3-small")
+store = InMemoryVectorStore(metric="cosine")
+retrieval = Retrieval(embedder, store)
+
+await retrieval.ingest([Document(content="SlimStack is minimal.", metadata={"topic": "intro"})])
+hits = await retrieval.search("minimal", k=3, filter={"topic": "intro"}, score_threshold=0.5)
+```
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
