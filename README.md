@@ -37,6 +37,15 @@ for page_doc in pdf_loader.lazy_load("report.pdf"):
     print(f"Page {page_doc.metadata['page_number']}: {len(page_doc.content)} chars")
 ```
 
+## Vector Stores
+
+SlimStack provides a minimal, async-first vector storage and similarity search interface (`VectorStore` Protocol) decoupled from embedding generation, document loaders, and chunkers:
+
+- **Contracts:** `VectorRecord` (frozen Pydantic v2 model with `id`, `vector`, optional `text`, and `metadata`; defaults `id` to an RFC 9562 UUIDv7 string via `uuid6`) and `SearchResult` (`record`, finite `score`).
+- **Backend:** `InMemoryVectorStore(dimensions=None, metric="cosine")` — pure-Python reference store supporting `"cosine"` (default), `"dot"`, and `"euclidean"` (negative distance, higher is more similar).
+- **Validation & Filtering:** Enforces non-empty finite float vectors, locks `dimensions` on first insert if unset (rejecting mismatches atomically), and supports exact-match `metadata` filtering on `search(..., k=5, filter=...)`.
+- **Limitations:** `InMemoryVectorStore` performs $O(N \cdot D)$ linear scans with exact-match metadata filtering only; external vector database adapters are not included.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
