@@ -111,3 +111,43 @@ async def test_validation_and_error_propagation() -> None:
 
     with pytest.raises(VectorStoreError, match="store down"):
         await Retrieval(emb, _BrokenStore(dimensions=2)).ingest([Document(content="hello")])
+
+
+@pytest.mark.asyncio
+async def test_score_threshold_and_k_validation() -> None:
+    emb = _FakeEmbedder(dims=2)
+    store = InMemoryVectorStore(dimensions=2, metric="cosine")
+    retrieval = Retrieval(emb, store)
+
+    await retrieval.ingest(
+        [
+            Document(id="exact", content="alpha exact"),
+            Document(id="ortho", content="beta ortho"),
+        ]
+    )
+
+    # Omitted -> returns both
+    assert len(await retrieval.search("alpha", k=2)) == 2
+    # Included -> filters out 0.0 orthogonal hit
+    hits = await retrieval.search("alpha", k=2, score_threshold=0.5)
+    assert [h.id for h in hits] == ["exact"]
+    # Boundary score (1.0)
+    assert [h.id for h in await retrieval.search("alpha", k=2, score_threshold=1.0)] == ["exact"]
+    # No matching results
+    assert await retrieval.search("alpha", k=2, score_threshold=1.1) == []
+
+    # Euclidean negative score threshold
+    l2_store = InMemoryVectorStore(dimensions=2, metric="euclidean")
+    l2_ret = Retrieval(emb, l2_store)
+    await l2_ret.ingest([Document(id="exact", content="alpha exact"), Document(id="far", content="beta far")])
+    l2_hits = await l2_ret.search("alpha", k=2, score_threshold=-0.5)
+    assert [h.id for h in l2_hits] == ["exact"]
+
+    # Invalid k and score_threshold
+    for bad_k in (True, 1.5, "2", 0, -1):
+        with pytest.raises(ValueError, match="positive integer"):
+            await retrieval.search("alpha", k=bad_k)  # type: ignore[arg-type]
+
+    for bad_thresh in (True, "0.5", float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="score_threshold"):
+            await retrieval.search("alpha", score_threshold=bad_thresh)  # type: ignore[arg-type]

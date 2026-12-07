@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -98,12 +99,20 @@ class Retrieval:
         *,
         k: int = 5,
         filter: Mapping[str, Any] | None = None,
+        score_threshold: float | None = None,
     ) -> list[RetrievedChunk]:
         """Embed a query string and return up to k matching RetrievedChunk objects."""
         if not isinstance(query, str) or not query.strip():
             raise ValueError("query must be a non-empty string.")
         if isinstance(k, bool) or not isinstance(k, int) or k <= 0:
             raise ValueError("k must be a positive integer.")
+        if score_threshold is not None:
+            if (
+                isinstance(score_threshold, bool)
+                or not isinstance(score_threshold, (int, float))
+                or not math.isfinite(score_threshold)
+            ):
+                raise ValueError("score_threshold must be a finite number or None.")
 
         query_vector = await self._embedder.embed_query(query)
         hits = await self._vectorstore.search(query_vector, k=k, filter=filter)
@@ -115,4 +124,5 @@ class Retrieval:
                 metadata=hit.record.metadata,
             )
             for hit in hits
+            if score_threshold is None or hit.score >= score_threshold
         ]
