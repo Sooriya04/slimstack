@@ -29,7 +29,7 @@ def _distance_to_score(distance: float, metric: SimilarityMetric) -> float:
         return max(-1.0, min(1.0, 1.0 - float(distance)))
     if metric == "euclidean":
         return -math.sqrt(max(0.0, float(distance)))
-    return -float(distance)
+    return 1.0 - float(distance)
 
 
 def _build_where(flt: Mapping[str, Any] | None) -> dict[str, Any] | None:
