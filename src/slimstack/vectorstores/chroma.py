@@ -132,17 +132,12 @@ class ChromaVectorStore:
         unique_records = list(deduped.values())
         ids = [r.id for r in unique_records]
         embeddings = [r.vector for r in unique_records]
-        documents = [r.text if r.text is not None else "" for r in unique_records]
-        metadatas = [dict(r.metadata) if r.metadata else None for r in unique_records]
-        # Track whether text was explicitly None via a reserved marker? No, preserve empty/None cleanly:
-        # Chroma accepts None in documents only if all or mixed; pass None if all None, else strings.
-        docs_arg: list[str] | None = (
-            None if all(r.text is None for r in unique_records) else [r.text or "" for r in unique_records]
+        docs_arg: list[str | None] | None = (
+            None if all(r.text is None for r in unique_records) else [r.text for r in unique_records]
         )
         metas_arg: list[dict[str, Any]] | None = (
             None if all(not r.metadata for r in unique_records) else [dict(r.metadata) for r in unique_records]
         )
-        _ = documents, metadatas
 
         try:
             await asyncio.to_thread(

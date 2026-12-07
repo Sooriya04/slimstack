@@ -17,6 +17,7 @@ from slimstack.vectorstores.base import (
     SimilarityMetric,
     VectorRecord,
     VectorStoreError,
+    _matches_filter,
     _validate_vector_values,
 )
 
@@ -36,13 +37,6 @@ def _import_faiss() -> tuple[Any, Any]:
 def _build_index(faiss: Any, dimensions: int, metric: SimilarityMetric) -> Any:
     base = faiss.IndexFlatL2(dimensions) if metric == "euclidean" else faiss.IndexFlatIP(dimensions)
     return faiss.IndexIDMap2(base)
-
-
-def _matches_filter(record: VectorRecord, flt: Mapping[str, Any]) -> bool:
-    for key, expected in flt.items():
-        if key not in record.metadata or record.metadata[key] != expected:
-            return False
-    return True
 
 
 def _distance_to_score(raw_dist: float, metric: SimilarityMetric) -> float:

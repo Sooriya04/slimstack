@@ -105,6 +105,13 @@ class VectorStore(Protocol):
         ...
 
 
+def _matches_filter(record: VectorRecord, flt: Mapping[str, Any]) -> bool:
+    for key, expected in flt.items():
+        if key not in record.metadata or record.metadata[key] != expected:
+            return False
+    return True
+
+
 def compute_similarity(
     a: Sequence[float],
     b: Sequence[float],

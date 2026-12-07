@@ -10,16 +10,10 @@ from slimstack.vectorstores.base import (
     SearchResult,
     SimilarityMetric,
     VectorRecord,
+    _matches_filter,
     _validate_vector_values,
     compute_similarity,
 )
-
-
-def _matches_filter(record: VectorRecord, flt: Mapping[str, Any]) -> bool:
-    for key, expected in flt.items():
-        if key not in record.metadata or record.metadata[key] != expected:
-            return False
-    return True
 
 
 class InMemoryVectorStore:
