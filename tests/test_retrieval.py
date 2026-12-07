@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 import pytest
+from pydantic import ValidationError
 
 from slimstack import (
     Chunk,
@@ -109,8 +110,13 @@ async def test_validation_and_error_propagation() -> None:
         async def add(self, records):  # type: ignore[override]
             raise VectorStoreError("store down")
 
+        async def search(self, query_vector, *, k=5, filter=None):  # type: ignore[override]
+            raise VectorStoreError("search down")
+
     with pytest.raises(VectorStoreError, match="store down"):
         await Retrieval(emb, _BrokenStore(dimensions=2)).ingest([Document(content="hello")])
+    with pytest.raises(VectorStoreError, match="search down"):
+        await Retrieval(emb, _BrokenStore(dimensions=2)).search("hello")
 
 
 @pytest.mark.asyncio
@@ -151,3 +157,30 @@ async def test_score_threshold_and_k_validation() -> None:
     for bad_thresh in (True, "0.5", float("nan"), float("inf"), float("-inf")):
         with pytest.raises(ValueError, match="score_threshold"):
             await retrieval.search("alpha", score_threshold=bad_thresh)  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_interleaved_mixed_batch_and_retrieved_chunk_immutability() -> None:
+    emb = _FakeEmbedder(dims=2)
+    store = InMemoryVectorStore(dimensions=2)
+    retrieval = Retrieval(emb, store)
+
+    d1 = Document(id="d1", content="alpha first")
+    c_pre = Chunk(id="c_pre", doc_id="d1", content="precomputed", embedding=[0.5, 0.5])
+    d2 = Document(id="d2", content="beta second")
+
+    ids = await retrieval.ingest([d1, c_pre, d2])
+    assert ids == ["d1", "c_pre", "d2"]
+    assert emb.embed_docs_calls == [["alpha first", "beta second"]]
+
+    stored = await store.get(["d1", "c_pre", "d2"])
+    assert stored[0] is not None and stored[0].vector == [1.0, 0.0]
+    assert stored[1] is not None and stored[1].vector == [0.5, 0.5]
+    assert stored[2] is not None and stored[2].vector == [0.0, 1.0]
+
+    meta = {"k": "v"}
+    rc = RetrievedChunk(id="r1", content="hi", score=0.9, metadata=meta)
+    meta["k"] = "mutated"
+    assert rc.metadata == {"k": "v"}
+    with pytest.raises(ValidationError):
+        rc.score = 0.1  # type: ignore[misc]
