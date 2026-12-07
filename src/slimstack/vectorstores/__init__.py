@@ -1,4 +1,6 @@
-"""Provider-independent vector store contracts and in-memory backend."""
+"""Provider-independent vector store contracts and backends."""
+
+from typing import Any
 
 from slimstack.vectorstores.base import (
     SearchResult,
@@ -9,9 +11,18 @@ from slimstack.vectorstores.base import (
 from slimstack.vectorstores.memory import InMemoryVectorStore
 
 __all__ = [
+    "ChromaVectorStore",
     "InMemoryVectorStore",
     "SearchResult",
     "VectorRecord",
     "VectorStore",
     "VectorStoreError",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    if name == "ChromaVectorStore":
+        from slimstack.vectorstores.chroma import ChromaVectorStore
+
+        return ChromaVectorStore
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

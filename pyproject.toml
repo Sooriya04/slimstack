@@ -36,6 +36,11 @@ Homepage = "https://github.com/Sooriya04/slimstack"
 Repository = "https://github.com/Sooriya04/slimstack"
 Issues = "https://github.com/Sooriya04/slimstack/issues"
 
+[project.optional-dependencies]
+chroma = [
+    "chromadb>=1.5.9",
+]
+
 [dependency-groups]
 dev = ["pytest>=8.0", "pytest-asyncio>=0.23.0"]
 
