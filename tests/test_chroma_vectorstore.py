@@ -130,3 +130,30 @@ async def test_error_translation(tmp_path: Path) -> None:
 
     with pytest.raises(VectorStoreError, match="Failed to initialize Chroma collection"):
         ChromaVectorStore(collection_name="broken", client=BrokenClient())
+
+
+@pytest.mark.asyncio
+async def test_dot_euclidean_and_zero_norm_cosine(tmp_path: Path) -> None:
+    cos_store = ChromaVectorStore(collection_name="cos_zero", path=tmp_path, metric="cosine")
+    with pytest.raises(ValueError, match="zero-norm"):
+        await cos_store.add([VectorRecord(id="z", vector=[0.0, 0.0])])
+    await cos_store.add([VectorRecord(id="u", vector=[1.0, 0.0])])
+    with pytest.raises(ValueError, match="zero-norm"):
+        await cos_store.search([0.0, 0.0])
+
+    dot_store = ChromaVectorStore(collection_name="dot_test", path=tmp_path, metric="dot")
+    await dot_store.add(
+        [VectorRecord(id="a", vector=[2.0, 0.0]), VectorRecord(id="b", vector=[0.5, 0.0])]
+    )
+    dot_hits = await dot_store.search([1.0, 0.0], k=2)
+    assert [h.record.id for h in dot_hits] == ["a", "b"]
+    assert dot_hits[0].score > dot_hits[1].score
+
+    l2_store = ChromaVectorStore(collection_name="l2_test", path=tmp_path, metric="euclidean")
+    await l2_store.add(
+        [VectorRecord(id="near", vector=[1.0, 0.0]), VectorRecord(id="far", vector=[5.0, 0.0])]
+    )
+    l2_hits = await l2_store.search([0.0, 0.0], k=2)
+    assert [h.record.id for h in l2_hits] == ["near", "far"]
+    assert l2_hits[0].score == pytest.approx(-1.0)
+    assert l2_hits[1].score == pytest.approx(-5.0)

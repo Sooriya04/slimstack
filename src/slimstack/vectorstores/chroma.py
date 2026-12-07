@@ -119,6 +119,8 @@ class ChromaVectorStore:
                     f"Vector dimension mismatch for record {rec.id!r}: "
                     f"expected {target_dim}, got {vec_len}."
                 )
+            if self._metric == "cosine" and math.fsum(x * x for x in rec.vector) == 0.0:
+                raise ValueError("Cosine similarity is undefined for zero-norm vectors.")
 
         # Deduplicate within the same batch keeping the last occurrence (upsert semantics).
         deduped: dict[str, VectorRecord] = {}
@@ -221,6 +223,8 @@ class ChromaVectorStore:
             raise ValueError(
                 f"Query vector dimension mismatch: expected {self._dimensions}, got {len(query)}."
             )
+        if self._metric == "cosine" and math.fsum(x * x for x in query) == 0.0:
+            raise ValueError("Cosine similarity is undefined for zero-norm vectors.")
 
         try:
             total = await asyncio.to_thread(self._collection.count)
