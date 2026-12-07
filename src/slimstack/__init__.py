@@ -8,6 +8,7 @@ from slimstack.chunkers import Chunker, MarkdownChunker, RecursiveTextChunker
 from slimstack.embeddings import Embedder, EmbeddingError, OpenAIEmbeddings
 from slimstack.loaders import MarkdownLoader, PDFLoader, TextLoader
 from slimstack.models import Model, ModelError
+from slimstack.retrieval import Retrieval, RetrievedChunk
 from slimstack.tools import Tool, ToolError, ToolRegistry, ToolResult, tool
 from slimstack.types import Chunk, Document
 from slimstack.vectorstores import (
@@ -37,6 +38,8 @@ __all__ = [
     "OpenAIEmbeddings",
     "PDFLoader",
     "RecursiveTextChunker",
+    "Retrieval",
+    "RetrievedChunk",
     "SearchResult",
     "TextLoader",
     "Tool",
