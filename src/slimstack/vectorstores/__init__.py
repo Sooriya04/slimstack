@@ -14,6 +14,7 @@ __all__ = [
     "ChromaVectorStore",
     "FAISSVectorStore",
     "InMemoryVectorStore",
+    "QdrantVectorStore",
     "SearchResult",
     "VectorRecord",
     "VectorStore",
@@ -30,4 +31,8 @@ def __getattr__(name: str) -> Any:
         from slimstack.vectorstores.faiss import FAISSVectorStore
 
         return FAISSVectorStore
+    if name == "QdrantVectorStore":
+        from slimstack.vectorstores.qdrant import QdrantVectorStore
+
+        return QdrantVectorStore
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
