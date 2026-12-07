@@ -37,6 +37,13 @@ for page_doc in pdf_loader.lazy_load("report.pdf"):
     print(f"Page {page_doc.metadata['page_number']}: {len(page_doc.content)} chars")
 ```
 
+## Embeddings
+
+SlimStack provides a provider-independent async embedding interface (`Embedder` Protocol) with no coupling to loaders, chunkers, or vector stores:
+
+- **Contracts:** `Embedder` (`@runtime_checkable` `Protocol` with dynamic `dimensions` discovery, `embed_query`, and `embed_documents`) and `EmbeddingError`.
+- **Backend:** `OpenAIEmbeddings` — async OpenAI-compatible `/v1/embeddings` client built on `httpx.AsyncClient` with batching and secret redaction.
+
 ## Vector Stores
 
 SlimStack provides a minimal, async-first vector storage and similarity search interface (`VectorStore` Protocol) decoupled from embedding generation, document loaders, and chunkers:
