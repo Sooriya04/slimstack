@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from slimstack.memory import ConversationBufferMemory
+from slimstack.memory import ConversationBufferMemory, ConversationBufferWindowMemory
 from slimstack.types import Message
 
 
@@ -38,3 +38,35 @@ async def test_buffer_memory_rejects_non_message() -> None:
     mem = ConversationBufferMemory()
     with pytest.raises(TypeError, match="Message"):
         await mem.add({"role": "user", "content": "hi"})  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_k", [0, -1, True, 1.5, "2"])
+def test_window_memory_invalid_k(bad_k: object) -> None:
+    with pytest.raises(ValueError, match="positive integer"):
+        ConversationBufferWindowMemory(k=bad_k)  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_window_memory_eviction_order_copy_and_clear() -> None:
+    win = ConversationBufferWindowMemory(k=2)
+    assert win.k == 2
+    assert await win.get() == []
+
+    m1 = Message(role="user", content="1")
+    m2 = Message(role="assistant", content="2")
+    m3 = Message(role="user", content="3")
+
+    await win.add(m1)
+    await win.add(m2)
+    assert await win.get() == [m1, m2]
+
+    await win.add(m3)
+    got = await win.get()
+    assert got == [m2, m3]
+
+    # Returned list mutation does not affect internal storage
+    got.clear()
+    assert await win.get() == [m2, m3]
+
+    await win.clear()
+    assert await win.get() == []
