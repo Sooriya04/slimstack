@@ -70,3 +70,16 @@ async def test_window_memory_eviction_order_copy_and_clear() -> None:
 
     await win.clear()
     assert await win.get() == []
+
+
+def test_memory_public_exports() -> None:
+    import slimstack
+    import slimstack.memory as mem_pkg
+
+    assert slimstack.ConversationBufferMemory is mem_pkg.ConversationBufferMemory
+    assert slimstack.ConversationBufferWindowMemory is mem_pkg.ConversationBufferWindowMemory
+
+    buf = slimstack.ConversationBufferMemory()
+    win = slimstack.ConversationBufferWindowMemory(k=3)
+    assert isinstance(buf, mem_pkg.ConversationBufferMemory)
+    assert isinstance(win, mem_pkg.ConversationBufferWindowMemory)
