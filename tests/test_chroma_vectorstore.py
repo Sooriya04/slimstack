@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import builtins
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -157,3 +159,39 @@ async def test_dot_euclidean_and_zero_norm_cosine(tmp_path: Path) -> None:
     assert [h.record.id for h in l2_hits] == ["near", "far"]
     assert l2_hits[0].score == pytest.approx(-1.0)
     assert l2_hits[1].score == pytest.approx(-5.0)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_add_locks_dimensions_atomically(tmp_path: Path) -> None:
+    store = ChromaVectorStore(collection_name="concurrent_dim_test", path=tmp_path)
+    assert store.dimensions is None
+
+    original_upsert = store._collection.upsert
+    upsert_calls: list[list[str]] = []
+
+    def slow_upsert(*args: Any, **kwargs: Any) -> Any:
+        upsert_calls.append(list(kwargs["ids"]))
+        time.sleep(0.05)
+        return original_upsert(*args, **kwargs)
+
+    store._collection.upsert = slow_upsert
+
+    results = await asyncio.gather(
+        store.add([VectorRecord(id="dim2", vector=[1.0, 0.0])]),
+        store.add([VectorRecord(id="dim3", vector=[1.0, 0.0, 0.0])]),
+        return_exceptions=True,
+    )
+
+    successes = [r for r in results if isinstance(r, list)]
+    failures = [r for r in results if isinstance(r, BaseException)]
+
+    assert successes == [["dim2"]]
+    assert len(failures) == 1
+    assert isinstance(failures[0], ValueError)
+    assert "dimension mismatch" in str(failures[0])
+    assert upsert_calls == [["dim2"]]
+    assert store.dimensions == 2
+    assert await store.get(["dim2", "dim3"]) == [
+        VectorRecord(id="dim2", vector=[1.0, 0.0]),
+        None,
+    ]
