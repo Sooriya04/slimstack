@@ -10,6 +10,7 @@ from slimstack.loaders import MarkdownLoader, PDFLoader, TextLoader
 from slimstack.memory import (
     ConversationBufferMemory,
     ConversationBufferWindowMemory,
+    ConversationSummaryBufferMemory,
     ConversationSummaryMemory,
 )
 from slimstack.models import Model, ModelError
@@ -34,6 +35,7 @@ __all__ = [
     "Chunker",
     "ConversationBufferMemory",
     "ConversationBufferWindowMemory",
+    "ConversationSummaryBufferMemory",
     "ConversationSummaryMemory",
     "Document",
     "Embedder",

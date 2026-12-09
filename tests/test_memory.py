@@ -11,6 +11,7 @@ from slimstack import Model, ModelError
 from slimstack.memory import (
     ConversationBufferMemory,
     ConversationBufferWindowMemory,
+    ConversationSummaryBufferMemory,
     ConversationSummaryMemory,
 )
 from slimstack.types import Message
@@ -178,5 +179,98 @@ async def test_summary_memory_edge_cases() -> None:
         # None content from model handled safely as ""
         await mem.add(Message(role="user", content="hello"))
         assert await mem.get_summary() == ""
+    finally:
+        await model.aclose()
+
+
+@pytest.mark.asyncio
+async def test_summary_buffer_memory_lifecycle_eviction_and_errors() -> None:
+    import slimstack
+    import slimstack.memory as mem_pkg
+
+    assert slimstack.ConversationSummaryBufferMemory is mem_pkg.ConversationSummaryBufferMemory
+
+    prompts: list[str] = []
+    fail_next = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal fail_next
+        if fail_next:
+            return httpx.Response(500, text="boom")
+        body = json.loads(request.content.decode("utf-8"))
+        user_msg = body["messages"][-1]["content"]
+        prompts.append(user_msg)
+        summary = f"S{len(prompts)}({user_msg.splitlines()[-1]})"
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": summary}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    model = Model(model="gpt-4o-mini", api_key="test-key", client=client)
+    try:
+        # Invalid configuration
+        with pytest.raises(TypeError, match="Model"):
+            ConversationSummaryBufferMemory("bad")  # type: ignore[arg-type]
+        for bad_limit in (0, -5, True, 1.5):
+            with pytest.raises(ValueError, match="max_token_limit"):
+                ConversationSummaryBufferMemory(model, max_token_limit=bad_limit)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="summary must be a str"):
+            ConversationSummaryBufferMemory(model, summary=123)  # type: ignore[arg-type]
+
+        # "user: aaaa" -> 3 tokens, "assistant: bbbb" -> 4 tokens
+        mem = ConversationSummaryBufferMemory(model, max_token_limit=7)
+        assert mem.max_token_limit == 7
+        assert await mem.get_messages() == []
+        assert await mem.get_summary() == ""
+
+        with pytest.raises(TypeError, match="Message"):
+            await mem.add({"role": "user", "content": "bad"})  # type: ignore[arg-type]
+
+        m1 = Message(role="user", content="aaaa")
+        m2 = Message(role="assistant", content="bbbb")
+        m3 = Message(role="user", content="cccc")
+        m4 = Message(role="assistant", content="dddd")
+
+        # Below limit: no summarization yet
+        await mem.add(m1)
+        await mem.add(m2)
+        assert len(prompts) == 0
+        assert await mem.get_messages() == [m1, m2]
+
+        # Exceeds limit: m1 evicted & summarized, m2+m3 remain in buffer
+        await mem.add(m3)
+        assert len(prompts) == 1
+        s1 = await mem.get_summary()
+        assert "user: aaaa" in s1
+        msgs = await mem.get_messages()
+        assert msgs[0].role == "system"
+        assert s1 in (msgs[0].content or "")
+        assert msgs[1:] == [m2, m3]
+
+        # Second cycle: preserves existing summary S1 when summarizing m2
+        await mem.add(m4)
+        assert len(prompts) == 2
+        assert "Current summary:" in prompts[-1]
+        assert s1 in prompts[-1]
+        assert (await mem.get_messages())[1:] == [m3, m4]
+
+        # ModelError leaves summary and buffer intact
+        prev_summary = await mem.get_summary()
+        prev_msgs = await mem.get_messages()
+        fail_next = True
+        with pytest.raises(ModelError):
+            await mem.add(Message(role="user", content="eeee"))
+        assert await mem.get_summary() == prev_summary
+        assert await mem.get_messages() == prev_msgs
+
+        await mem.clear()
+        assert await mem.get_summary() == ""
+        assert await mem.get_messages() == []
     finally:
         await model.aclose()
