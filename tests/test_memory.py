@@ -274,3 +274,46 @@ async def test_summary_buffer_memory_lifecycle_eviction_and_errors() -> None:
         assert await mem.get_messages() == []
     finally:
         await model.aclose()
+
+
+@pytest.mark.asyncio
+async def test_summary_buffer_memory_boundaries_and_copy_isolation() -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": f"sum-{calls}"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    model = Model(model="gpt-4o-mini", api_key="test-key", client=client)
+    try:
+        # "user: hi" -> 8 chars -> (8 + 3) // 4 == 2 tokens
+        mem = ConversationSummaryBufferMemory(model, max_token_limit=2)
+        m1 = Message(role="user", content="hi")
+        await mem.add(m1)
+        assert calls == 0
+        got = await mem.get_messages()
+        assert got == [m1]
+
+        # Returned list mutation must not affect internal storage
+        got.clear()
+        assert await mem.get_messages() == [m1]
+
+        # Oversized single message (> 2 tokens) triggers eviction of all buffered messages
+        m_big = Message(role="user", content="1234567890")
+        await mem.add(m_big)
+        assert calls == 1
+        assert await mem.get_summary() == "sum-1"
+        msgs = await mem.get_messages()
+        assert len(msgs) == 1 and msgs[0].role == "system"
+    finally:
+        await model.aclose()
