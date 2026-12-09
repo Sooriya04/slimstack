@@ -148,3 +148,35 @@ async def test_summary_memory_updates_clear_and_error_handling() -> None:
 def test_summary_memory_init_and_add_validation() -> None:
     with pytest.raises(TypeError, match="Model"):
         ConversationSummaryMemory("not-a-model")  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_summary_memory_edge_cases() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": None}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    model = Model(model="gpt-4o-mini", api_key="test-key", client=client)
+    try:
+        with pytest.raises(TypeError, match="summary must be a str"):
+            ConversationSummaryMemory(model, summary=123)  # type: ignore[arg-type]
+
+        mem = ConversationSummaryMemory(model, summary="Initial context.")
+        assert await mem.get_summary() == "Initial context."
+
+        with pytest.raises(TypeError, match="Message"):
+            await mem.add({"role": "user", "content": "bad"})  # type: ignore[arg-type]
+
+        # None content from model handled safely as ""
+        await mem.add(Message(role="user", content="hello"))
+        assert await mem.get_summary() == ""
+    finally:
+        await model.aclose()
