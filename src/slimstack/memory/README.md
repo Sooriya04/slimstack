@@ -59,3 +59,24 @@ memory = ConversationBufferWindowMemory(k=10)
 await memory.add(Message(role="user", content="Hello"))
 recent = await memory.get()
 ```
+
+## Long-Term Memory
+
+`LongTermMemory` provides persistent, user/session-scoped semantic memory by composing `Retrieval` (`Embedder` + `VectorStore`).
+
+```python
+from slimstack.embeddings import OpenAIEmbedder
+from slimstack.memory import LongTermMemory
+from slimstack.vectorstores import InMemoryVectorStore
+
+mem = LongTermMemory(
+    embedder=OpenAIEmbedder(),
+    vectorstore=InMemoryVectorStore(),
+    user_id="user_123",
+)
+
+entry_id = await mem.add("Prefers concise Python examples.")
+hits = await mem.search("coding preferences", k=3)
+await mem.update(entry_id, "Prefers concise async Python examples.")
+await mem.delete([entry_id])
+```
