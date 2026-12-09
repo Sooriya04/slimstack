@@ -1,17 +1,61 @@
 # `slimstack.memory`
 
-Async-first conversation memory primitives using `Message`.
+Async-first conversation memory primitives built on `Message`.
 
-## Public API
-- `ConversationBufferMemory`: Retains the complete conversation history in insertion order (`add(message)`, `get_messages()`, `clear()`).
-- `ConversationBufferWindowMemory(k)`: Retains only the most recent `k` messages using `deque(maxlen=k)`, evicting the oldest (`add(message)`, `get()`, `clear()`).
-- `ConversationSummaryMemory(model, *, summary="")`: Uses a `Model` via `agenerate()` to maintain a progressively updated conversation summary (`add(message)`, `get_summary()`, `clear()`).
+```python
+from slimstack import (
+    ConversationBufferMemory,
+    ConversationBufferWindowMemory,
+    ConversationSummaryMemory,
+)
+# or
+from slimstack.memory import (
+    ConversationBufferMemory,
+    ConversationBufferWindowMemory,
+    ConversationSummaryMemory,
+)
+```
+
+---
+
+## `ConversationBufferMemory`
+
+Stores the complete `Message` history in insertion order.
+
+- `async add(message: Message) -> None`
+- `async get_messages() -> list[Message]` — returns a shallow copy (`list(self._messages)`).
+- `async clear() -> None`
+
+---
+
+## `ConversationBufferWindowMemory(k: int)`
+
+Retains only the most recent `k` messages using `collections.deque(maxlen=k)`, automatically evicting the oldest.
+
+- `k` property returns configured window size.
+- `async add(message: Message) -> None`
+- `async get() -> list[Message]` — returns a shallow copy of retained messages.
+- `async clear() -> None`
+- **Validation:** Rejects `bool`, non-`int`, and `k <= 0` with `ValueError`.
+
+---
+
+## `ConversationSummaryMemory(model: Model, *, summary: str = "")`
+
+Maintains a progressively updated conversation summary via `Model.agenerate()`.
+
+- `async add(message: Message) -> None` — incorporates the new message into the running summary; leaves existing summary untouched if `ModelError` is raised.
+- `async get_summary() -> str`
+- `async clear() -> None`
+
+All three implementations validate `isinstance(message, Message)` in `add()` and raise `TypeError` on invalid input.
 
 ## Example
+
 ```python
 from slimstack import ConversationBufferWindowMemory, Message
 
-mem = ConversationBufferWindowMemory(k=10)
-await mem.add(Message(role="user", content="Hello"))
-recent = await mem.get()
+memory = ConversationBufferWindowMemory(k=10)
+await memory.add(Message(role="user", content="Hello"))
+recent = await memory.get()
 ```
