@@ -382,3 +382,15 @@ async def test_token_buffer_memory_eviction_order_clear_and_failures() -> None:
     mem_bad_val = ConversationTokenBufferMemory(max_token_limit=10, token_counter=lambda _: -1)
     with pytest.raises(ValueError, match="non-negative integer"):
         await mem_bad_val.add(m1)
+
+    with pytest.raises(TypeError, match="callable"):
+        ConversationTokenBufferMemory(max_token_limit=10, token_counter="bad")  # type: ignore[arg-type]
+
+    mem_bool_val = ConversationTokenBufferMemory(max_token_limit=10, token_counter=lambda _: True)
+    with pytest.raises(ValueError, match="non-negative integer"):
+        await mem_bool_val.add(m1)
+
+    # Exact single-message boundary is retained
+    mem_exact = ConversationTokenBufferMemory(max_token_limit=3)
+    await mem_exact.add(m1)  # 3 tokens == 3
+    assert await mem_exact.get() == [m1]
