@@ -13,6 +13,7 @@ from slimstack.memory import (
     ConversationBufferWindowMemory,
     ConversationSummaryBufferMemory,
     ConversationSummaryMemory,
+    ConversationTokenBufferMemory,
 )
 from slimstack.types import Message
 
@@ -317,3 +318,67 @@ async def test_summary_buffer_memory_boundaries_and_copy_isolation() -> None:
         assert len(msgs) == 1 and msgs[0].role == "system"
     finally:
         await model.aclose()
+
+
+@pytest.mark.parametrize("bad_limit", [0, -1, True, 1.5, "10"])
+def test_token_buffer_memory_invalid_limit(bad_limit: object) -> None:
+    with pytest.raises(ValueError, match="max_token_limit"):
+        ConversationTokenBufferMemory(max_token_limit=bad_limit)  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_token_buffer_memory_eviction_order_clear_and_failures() -> None:
+    import slimstack
+    import slimstack.memory as mem_pkg
+
+    assert slimstack.ConversationTokenBufferMemory is mem_pkg.ConversationTokenBufferMemory
+
+    # "user: aaaa" -> 3 tokens, "assistant: bbbb" -> 4 tokens
+    mem = ConversationTokenBufferMemory(max_token_limit=7)
+    assert mem.max_token_limit == 7
+    assert await mem.get() == []
+
+    with pytest.raises(TypeError, match="Message"):
+        await mem.add({"role": "user", "content": "bad"})  # type: ignore[arg-type]
+
+    m1 = Message(role="user", content="aaaa")       # 3 tokens
+    m2 = Message(role="assistant", content="bbbb")  # 4 tokens
+    m3 = Message(role="user", content="cccc")       # 3 tokens
+
+    await mem.add(m1)
+    await mem.add(m2)
+    got = await mem.get()
+    assert got == [m1, m2]
+
+    # Copy isolation
+    got.clear()
+    assert await mem.get() == [m1, m2]
+
+    # Exceeds limit (3 + 4 + 3 = 10 > 7) -> evicts m1, keeps [m2, m3] (7 <= 7)
+    await mem.add(m3)
+    assert await mem.get() == [m2, m3]
+
+    # Single message exceeding limit -> buffer becomes empty
+    m_huge = Message(role="user", content="x" * 100)
+    await mem.add(m_huge)
+    assert await mem.get() == []
+
+    await mem.add(m1)
+    await mem.clear()
+    assert await mem.get() == []
+
+    # Token-counting failure leaves buffer intact
+    def broken_counter(msg: Message) -> int:
+        if msg.content == "fail":
+            raise RuntimeError("tokenizer error")
+        return 2
+
+    mem_custom = ConversationTokenBufferMemory(max_token_limit=10, token_counter=broken_counter)
+    await mem_custom.add(m1)
+    with pytest.raises(RuntimeError, match="tokenizer error"):
+        await mem_custom.add(Message(role="user", content="fail"))
+    assert await mem_custom.get() == [m1]
+
+    mem_bad_val = ConversationTokenBufferMemory(max_token_limit=10, token_counter=lambda _: -1)
+    with pytest.raises(ValueError, match="non-negative integer"):
+        await mem_bad_val.add(m1)

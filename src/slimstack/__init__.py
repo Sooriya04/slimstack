@@ -12,6 +12,7 @@ from slimstack.memory import (
     ConversationBufferWindowMemory,
     ConversationSummaryBufferMemory,
     ConversationSummaryMemory,
+    ConversationTokenBufferMemory,
 )
 from slimstack.models import Model, ModelError
 from slimstack.retrieval import Retrieval, RetrievedChunk
@@ -37,6 +38,7 @@ __all__ = [
     "ConversationBufferWindowMemory",
     "ConversationSummaryBufferMemory",
     "ConversationSummaryMemory",
+    "ConversationTokenBufferMemory",
     "Document",
     "Embedder",
     "EmbeddingError",
