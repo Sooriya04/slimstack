@@ -71,6 +71,29 @@ await retrieval.ingest([Document(content="SlimStack is minimal.", metadata={"top
 hits = await retrieval.search("minimal", k=3, filter={"topic": "intro"}, score_threshold=0.5)
 ```
 
+## Conversation Memory
+
+SlimStack provides two minimal, async-first in-memory conversation buffers using `Message`:
+
+- **`ConversationBufferMemory`**: Retains the complete conversation history in insertion order (`add(message)`, `get_messages()`, `clear()`).
+- **`ConversationBufferWindowMemory(k)`**: Retains only the most recent `k` messages, automatically evicting the oldest (`add(message)`, `get()`, `clear()`).
+
+Both return shallow copies so caller mutations cannot alter internal state.
+
+```python
+from slimstack import ConversationBufferMemory, ConversationBufferWindowMemory, Message
+
+buf = ConversationBufferMemory()
+await buf.add(Message(role="user", content="Hello"))
+history = await buf.get_messages()
+
+win = ConversationBufferWindowMemory(k=10)
+await win.add(Message(role="user", content="Latest turn"))
+recent = await win.get()
+```
+
+They can be passed into `Agent` workflows manually by reading `await buf.get_messages()` (or `await win.get()`) as the message history.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
