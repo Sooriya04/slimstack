@@ -663,5 +663,45 @@ async def test_astream_forces_stream_true_overriding_kwargs() -> None:
     assert recorded_payloads[0]["stream"] is True
 
 
+@pytest.mark.asyncio
+async def test_agenerate_and_astream_protect_model_and_messages_from_kwargs() -> None:
+    recorded_payloads: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.read())
+        recorded_payloads.append(body)
+        if body.get("stream"):
+            return httpx.Response(200, content=b"data: [DONE]\n\n")
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"role": "assistant", "content": "ok"}}]},
+        )
+
+    client = _make_mock_client(handler)
+    model = Model(model_name="gpt-4o", client=client)
+    msgs = [Message(role="user", content="Real prompt")]
+
+    await model.agenerate(
+        msgs,
+        model="hijacked-model",
+        temperature=0.3,
+    )
+    async for _ in model.astream(
+        msgs,
+        model="hijacked-model",
+        temperature=0.3,
+    ):
+        pass
+
+    assert len(recorded_payloads) == 2
+    for payload in recorded_payloads:
+        assert payload["model"] == "gpt-4o"
+        assert payload["messages"] == [{"role": "user", "content": "Real prompt"}]
+        assert payload["temperature"] == 0.3
+
+    with pytest.raises(TypeError, match="multiple values for argument 'messages'"):
+        await model.agenerate(msgs, messages=[{"role": "user", "content": "Hijacked"}])  # type: ignore[misc]
+
+
 
 

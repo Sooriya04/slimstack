@@ -152,9 +152,9 @@ class Model(_AsyncHTTPClientMixin):
         url = f"{self.base_url}/chat/completions"
         headers = self._get_headers()
         payload: dict[str, Any] = {
+            **kwargs,
             "model": self.model_name,
             "messages": self._serialize_messages(messages),
-            **kwargs,
         }
         if tools:
             payload["tools"] = tools
@@ -189,9 +189,9 @@ class Model(_AsyncHTTPClientMixin):
         url = f"{self.base_url}/chat/completions"
         headers = self._get_headers()
         payload: dict[str, Any] = {
+            **kwargs,
             "model": self.model_name,
             "messages": self._serialize_messages(messages),
-            **kwargs,
             "stream": True,
         }
         if tools:
