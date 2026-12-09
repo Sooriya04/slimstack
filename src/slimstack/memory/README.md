@@ -6,13 +6,17 @@ Async-first conversation memory primitives built on `Message`.
 from slimstack import (
     ConversationBufferMemory,
     ConversationBufferWindowMemory,
+    ConversationSummaryBufferMemory,
     ConversationSummaryMemory,
+    ConversationTokenBufferMemory,
 )
 # or
 from slimstack.memory import (
     ConversationBufferMemory,
     ConversationBufferWindowMemory,
+    ConversationSummaryBufferMemory,
     ConversationSummaryMemory,
+    ConversationTokenBufferMemory,
 )
 ```
 
@@ -49,6 +53,27 @@ Maintains a progressively updated conversation summary via `Model.agenerate()`.
 - `async clear() -> None`
 
 All three implementations validate `isinstance(message, Message)` in `add()` and raise `TypeError` on invalid input.
+
+---
+
+## `ConversationSummaryBufferMemory(model: Model, max_token_limit: int = 2000, *, summary: str = "")`
+
+Keeps recent messages within `max_token_limit` (using `_estimate_tokens`) and summarizes older evicted messages via `Model.agenerate()`.
+
+- `async add(message: Message) -> None` — evicts and summarizes oldest messages atomically on overflow; leaves state unchanged if `ModelError` is raised.
+- `async get_messages() -> list[Message]` — prepends the summary as a `system` `Message` when non-empty, followed by buffered messages.
+- `async get_summary() -> str`
+- `async clear() -> None`
+
+---
+
+## `ConversationTokenBufferMemory(max_token_limit: int = 2000, *, token_counter: Callable[[Message], int] | None = None)`
+
+Retains recent messages within `max_token_limit`, evicting oldest messages without summarization.
+
+- `async add(message: Message) -> None` — validates `token_counter` outputs (non-negative `int`, no `bool`) and leaves buffer unchanged on counter errors.
+- `async get() -> list[Message]` — returns a shallow copy in insertion order.
+- `async clear() -> None`
 
 ## Example
 

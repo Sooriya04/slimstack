@@ -73,11 +73,13 @@ hits = await retrieval.search("minimal", k=3, filter={"topic": "intro"}, score_t
 
 ## Conversation Memory
 
-SlimStack provides three minimal, async-first in-memory conversation components using `Message`:
+SlimStack provides five minimal, async-first in-memory conversation components using `Message`:
 
 - **`ConversationBufferMemory`**: Retains the complete conversation history in insertion order (`add(message)`, `get_messages()`, `clear()`).
 - **`ConversationBufferWindowMemory(k)`**: Retains only the most recent `k` messages, automatically evicting the oldest (`add(message)`, `get()`, `clear()`).
 - **`ConversationSummaryMemory(model, *, summary="")`**: Uses a `Model` via `agenerate()` to maintain a progressively updated conversation summary (`add(message)`, `get_summary()`, `clear()`).
+- **`ConversationSummaryBufferMemory(model, max_token_limit=2000, *, summary="")`**: Keeps recent messages within `max_token_limit` and summarizes older evicted messages (`add(message)`, `get_messages()`, `get_summary()`, `clear()`).
+- **`ConversationTokenBufferMemory(max_token_limit=2000, *, token_counter=None)`**: Retains recent messages within `max_token_limit` without summarization (`add(message)`, `get()`, `clear()`).
 
 Both return shallow copies so caller mutations cannot alter internal state.
 
