@@ -95,3 +95,17 @@ await em.extract_and_store(Message(role="user", content="Alice leads the SlimSta
 alice = await em.get("Alice")
 projects = await em.search("AI library", entity_type="project")
 ```
+
+## Knowledge Graph Memory
+
+`KnowledgeGraphMemory` stores, extracts, queries, and traverses directed entity relationships (`Relation`) by composing `Model` and `LongTermMemory`.
+
+```python
+from slimstack.memory import KnowledgeGraphMemory
+from slimstack.types.messages import Message
+
+kg = KnowledgeGraphMemory(model=model, memory=ltm)
+await kg.add("SlimStack", "built_with", "Python")
+await kg.extract_and_store(Message(role="user", content="I work on SlimStack."))
+rels = await kg.traverse("User", depth=2)
+```

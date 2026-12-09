@@ -13,8 +13,10 @@ from slimstack.memory import (
     ConversationSummaryMemory,
     Entity,
     EntityMemory,
+    KnowledgeGraphMemory,
     LongTermMemory,
     MemoryEntry,
+    Relation,
 )
 from slimstack.models import Model, ModelError
 from slimstack.retrieval import Retrieval, RetrievedChunk
@@ -45,6 +47,7 @@ __all__ = [
     "Entity",
     "EntityMemory",
     "InMemoryVectorStore",
+    "KnowledgeGraphMemory",
     "LongTermMemory",
     "MarkdownChunker",
     "MarkdownLoader",
@@ -54,6 +57,7 @@ __all__ = [
     "OpenAIEmbeddings",
     "PDFLoader",
     "RecursiveTextChunker",
+    "Relation",
     "Retrieval",
     "RetrievedChunk",
     "SearchResult",

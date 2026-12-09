@@ -107,3 +107,47 @@ async def test_empty_messages_and_invalid_name() -> None:
     assert await em.extract_and_store(Message(role="user", content="   ")) == []
     with pytest.raises(ValueError, match="Entity name"):
         await em.get("  ")
+
+
+@pytest.mark.asyncio
+async def test_fenced_json_malformed_and_duplicate_entities() -> None:
+    model = _FakeModel(
+        [
+            "not valid json",
+            '```json\n[{"name": "Alice", "entity_type": "person", "facts": "Likes Python."}, '
+            '{"name": "alice", "entity_type": "person", "facts": "Uses SlimStack."}]\n```',
+            "",  # empty merge response -> fallback concatenation
+        ]
+    )
+    ltm = LongTermMemory(_FakeEmbedder(), InMemoryVectorStore(dimensions=3), user_id="u1")
+    em = EntityMemory(model, ltm)  # type: ignore[arg-type]
+
+    assert await em.extract_and_store(Message(role="user", content="Hello")) == []
+
+    stored = await em.extract_and_store(Message(role="user", content="Alice likes Python and SlimStack."))
+    assert len(stored) == 2
+    fetched = await em.get("Alice")
+    assert fetched is not None
+    assert "Likes Python." in fetched.summary
+    assert "Uses SlimStack." in fetched.summary
+
+
+@pytest.mark.asyncio
+async def test_entity_user_isolation() -> None:
+    store = InMemoryVectorStore(dimensions=3)
+    em_u1 = EntityMemory(
+        _FakeModel(['[{"name": "Alice", "entity_type": "person", "facts": "u1 Alice"}]']),  # type: ignore[arg-type]
+        LongTermMemory(_FakeEmbedder(), store, user_id="u1"),
+    )
+    em_u2 = EntityMemory(
+        _FakeModel(['[{"name": "Alice", "entity_type": "person", "facts": "u2 Alice"}]']),  # type: ignore[arg-type]
+        LongTermMemory(_FakeEmbedder(), store, user_id="u2"),
+    )
+
+    await em_u1.extract_and_store(Message(role="user", content="Alice"))
+    await em_u2.extract_and_store(Message(role="user", content="Alice"))
+
+    a1 = await em_u1.get("Alice")
+    a2 = await em_u2.get("Alice")
+    assert a1 is not None and a1.summary == "u1 Alice"
+    assert a2 is not None and a2.summary == "u2 Alice"
