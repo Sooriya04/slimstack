@@ -74,6 +74,7 @@ class ChromaVectorStore:
 
         self._dimensions: int | None = dimensions
         self._metric: SimilarityMetric = metric
+        self._dim_lock = asyncio.Lock()
 
         try:
             if client is not None:
@@ -109,49 +110,50 @@ class ChromaVectorStore:
         if not records:
             return []
 
-        target_dim = self._dimensions
-        for rec in records:
-            vec_len = len(rec.vector)
-            if target_dim is None:
-                target_dim = vec_len
-            elif vec_len != target_dim:
-                raise ValueError(
-                    f"Vector dimension mismatch for record {rec.id!r}: "
-                    f"expected {target_dim}, got {vec_len}."
-                )
-            if self._metric == "cosine" and math.fsum(x * x for x in rec.vector) == 0.0:
-                raise ValueError("Cosine similarity is undefined for zero-norm vectors.")
+        async with self._dim_lock:
+            target_dim = self._dimensions
+            for rec in records:
+                vec_len = len(rec.vector)
+                if target_dim is None:
+                    target_dim = vec_len
+                elif vec_len != target_dim:
+                    raise ValueError(
+                        f"Vector dimension mismatch for record {rec.id!r}: "
+                        f"expected {target_dim}, got {vec_len}."
+                    )
+                if self._metric == "cosine" and math.fsum(x * x for x in rec.vector) == 0.0:
+                    raise ValueError("Cosine similarity is undefined for zero-norm vectors.")
 
-        # Deduplicate within the same batch keeping the last occurrence (upsert semantics).
-        deduped: dict[str, VectorRecord] = {}
-        ordered_ids: list[str] = []
-        for rec in records:
-            deduped[rec.id] = rec
-            ordered_ids.append(rec.id)
+            # Deduplicate within the same batch keeping the last occurrence (upsert semantics).
+            deduped: dict[str, VectorRecord] = {}
+            ordered_ids: list[str] = []
+            for rec in records:
+                deduped[rec.id] = rec
+                ordered_ids.append(rec.id)
 
-        unique_records = list(deduped.values())
-        ids = [r.id for r in unique_records]
-        embeddings = [r.vector for r in unique_records]
-        docs_arg: list[str | None] | None = (
-            None if all(r.text is None for r in unique_records) else [r.text for r in unique_records]
-        )
-        metas_arg: list[dict[str, Any]] | None = (
-            None if all(not r.metadata for r in unique_records) else [dict(r.metadata) for r in unique_records]
-        )
-
-        try:
-            await asyncio.to_thread(
-                self._collection.upsert,
-                ids=ids,
-                embeddings=embeddings,
-                documents=docs_arg,
-                metadatas=metas_arg,
+            unique_records = list(deduped.values())
+            ids = [r.id for r in unique_records]
+            embeddings = [r.vector for r in unique_records]
+            docs_arg: list[str | None] | None = (
+                None if all(r.text is None for r in unique_records) else [r.text for r in unique_records]
             )
-        except Exception as exc:
-            raise VectorStoreError(f"Chroma upsert failed: {exc}") from exc
+            metas_arg: list[dict[str, Any]] | None = (
+                None if all(not r.metadata for r in unique_records) else [dict(r.metadata) for r in unique_records]
+            )
 
-        self._dimensions = target_dim
-        return ordered_ids
+            try:
+                await asyncio.to_thread(
+                    self._collection.upsert,
+                    ids=ids,
+                    embeddings=embeddings,
+                    documents=docs_arg,
+                    metadatas=metas_arg,
+                )
+            except Exception as exc:
+                raise VectorStoreError(f"Chroma upsert failed: {exc}") from exc
+
+            self._dimensions = target_dim
+            return ordered_ids
 
     async def get(self, ids: Sequence[str]) -> list[VectorRecord | None]:
         """Retrieve records by ID in input order, returning None for missing IDs."""

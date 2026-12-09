@@ -25,7 +25,7 @@ ToolRegistry(tools: Sequence[Tool | Callable[..., Any]] | None = None)
 ```
 
 - `register(fn_or_tool=None, *, override: bool = False)` — works as `@registry.register` or `@registry.register(override=True)`.
-- `execute(tool_call: ToolCall) -> ToolResult` / `async aexecute(tool_call: ToolCall) -> ToolResult` — validates arguments with Pydantic and contains exceptions inside `ToolResult(tool_call_id, name, output, is_error)`.
+- `execute(tool_call: ToolCall) -> ToolResult` / `async aexecute(tool_call: ToolCall) -> ToolResult` — validates arguments with Pydantic and contains exceptions inside `ToolResult(tool_call_id, name, content, success, error, raw_output)`.
 - `execute_to_message(tool_call: ToolCall) -> Message` / `async aexecute_to_message(tool_call: ToolCall) -> Message` — converts results directly into `role="tool"` `Message`s.
 
 ## Example
