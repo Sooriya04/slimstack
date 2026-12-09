@@ -2,9 +2,17 @@
 
 from __future__ import annotations
 
+import json
+
+import httpx
 import pytest
 
-from slimstack.memory import ConversationBufferMemory, ConversationBufferWindowMemory
+from slimstack import Model, ModelError
+from slimstack.memory import (
+    ConversationBufferMemory,
+    ConversationBufferWindowMemory,
+    ConversationSummaryMemory,
+)
 from slimstack.types import Message
 
 
@@ -83,3 +91,60 @@ def test_memory_public_exports() -> None:
     win = slimstack.ConversationBufferWindowMemory(k=3)
     assert isinstance(buf, mem_pkg.ConversationBufferMemory)
     assert isinstance(win, mem_pkg.ConversationBufferWindowMemory)
+    assert slimstack.ConversationSummaryMemory is mem_pkg.ConversationSummaryMemory
+
+
+@pytest.mark.asyncio
+async def test_summary_memory_updates_clear_and_error_handling() -> None:
+    calls: list[str] = []
+    fail_next = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal fail_next
+        if fail_next:
+            return httpx.Response(500, text="server error")
+        body = json.loads(request.content.decode("utf-8"))
+        user_msg = body["messages"][-1]["content"]
+        calls.append(user_msg)
+        summary = f"Summary({len(calls)}): {user_msg.splitlines()[-1]}"
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": summary}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    model = Model(model="gpt-4o-mini", api_key="test-key", client=client)
+    try:
+        mem = ConversationSummaryMemory(model)
+        assert await mem.get_summary() == ""
+
+        await mem.add(Message(role="user", content="My name is Sooriya."))
+        s1 = await mem.get_summary()
+        assert "My name is Sooriya." in s1
+
+        await mem.add(Message(role="assistant", content="Nice to meet you."))
+        s2 = await mem.get_summary()
+        assert "Current summary:" in calls[-1]
+        assert s1 in calls[-1]
+        assert "Nice to meet you." in s2
+
+        # ModelError must propagate without corrupting existing summary
+        fail_next = True
+        with pytest.raises(ModelError):
+            await mem.add(Message(role="user", content="This fails"))
+        assert await mem.get_summary() == s2
+
+        await mem.clear()
+        assert await mem.get_summary() == ""
+    finally:
+        await model.aclose()
+
+
+def test_summary_memory_init_and_add_validation() -> None:
+    with pytest.raises(TypeError, match="Model"):
+        ConversationSummaryMemory("not-a-model")  # type: ignore[arg-type]

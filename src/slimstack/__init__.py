@@ -7,7 +7,11 @@ from slimstack.agents import Agent, AgentResult, run_agent
 from slimstack.chunkers import Chunker, MarkdownChunker, RecursiveTextChunker
 from slimstack.embeddings import Embedder, EmbeddingError, OpenAIEmbeddings
 from slimstack.loaders import MarkdownLoader, PDFLoader, TextLoader
-from slimstack.memory import ConversationBufferMemory, ConversationBufferWindowMemory
+from slimstack.memory import (
+    ConversationBufferMemory,
+    ConversationBufferWindowMemory,
+    ConversationSummaryMemory,
+)
 from slimstack.models import Model, ModelError
 from slimstack.retrieval import Retrieval, RetrievedChunk
 from slimstack.tools import Tool, ToolError, ToolRegistry, ToolResult, tool
@@ -30,6 +34,7 @@ __all__ = [
     "Chunker",
     "ConversationBufferMemory",
     "ConversationBufferWindowMemory",
+    "ConversationSummaryMemory",
     "Document",
     "Embedder",
     "EmbeddingError",
