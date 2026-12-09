@@ -101,3 +101,21 @@ async def test_validation_errors() -> None:
         await mem.add("valid", id="  ")
     with pytest.raises(ValueError, match="id"):
         await mem.update("  ", "valid")
+
+
+@pytest.mark.asyncio
+async def test_search_filter_and_score_threshold() -> None:
+    store = InMemoryVectorStore(dimensions=3)
+    mem = LongTermMemory(_KeywordEmbedder(), store, user_id="alice")
+
+    await mem.add("Alice loves Python", metadata={"kind": "lang"})
+    await mem.add("Alice drinks coffee", metadata={"kind": "drink"})
+
+    filtered = await mem.search("Python", filter={"kind": "drink"})
+    assert len(filtered) == 1
+    assert filtered[0].content == "Alice drinks coffee"
+    assert filtered[0].metadata["user_id"] == "alice"
+
+    high_threshold = await mem.search("Python", score_threshold=0.99)
+    assert len(high_threshold) == 1
+    assert high_threshold[0].content == "Alice loves Python"

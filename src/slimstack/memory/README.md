@@ -80,3 +80,18 @@ hits = await mem.search("coding preferences", k=3)
 await mem.update(entry_id, "Prefers concise async Python examples.")
 await mem.delete([entry_id])
 ```
+
+## Entity Memory
+
+`EntityMemory` extracts, consolidates, and retrieves structured entities (`Entity`) by composing `Model` and `LongTermMemory`.
+
+```python
+from slimstack.memory import EntityMemory, LongTermMemory
+from slimstack.models import Model
+from slimstack.types.messages import Message
+
+em = EntityMemory(model=Model("gpt-4o-mini"), memory=ltm)
+await em.extract_and_store(Message(role="user", content="Alice leads the SlimStack project."))
+alice = await em.get("Alice")
+projects = await em.search("AI library", entity_type="project")
+```

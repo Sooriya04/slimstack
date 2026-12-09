@@ -11,6 +11,10 @@ from slimstack.memory import (
     ConversationBufferMemory,
     ConversationBufferWindowMemory,
     ConversationSummaryMemory,
+    Entity,
+    EntityMemory,
+    LongTermMemory,
+    MemoryEntry,
 )
 from slimstack.models import Model, ModelError
 from slimstack.retrieval import Retrieval, RetrievedChunk
@@ -38,9 +42,13 @@ __all__ = [
     "Document",
     "Embedder",
     "EmbeddingError",
+    "Entity",
+    "EntityMemory",
     "InMemoryVectorStore",
+    "LongTermMemory",
     "MarkdownChunker",
     "MarkdownLoader",
+    "MemoryEntry",
     "Model",
     "ModelError",
     "OpenAIEmbeddings",
