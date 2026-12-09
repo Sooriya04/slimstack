@@ -84,3 +84,53 @@ memory = ConversationBufferWindowMemory(k=10)
 await memory.add(Message(role="user", content="Hello"))
 recent = await memory.get()
 ```
+
+## Long-Term Memory
+
+`LongTermMemory` provides persistent, user/session-scoped semantic memory by composing `Retrieval` (`Embedder` + `VectorStore`).
+
+```python
+from slimstack.embeddings import OpenAIEmbedder
+from slimstack.memory import LongTermMemory
+from slimstack.vectorstores import InMemoryVectorStore
+
+mem = LongTermMemory(
+    embedder=OpenAIEmbedder(),
+    vectorstore=InMemoryVectorStore(),
+    user_id="user_123",
+)
+
+entry_id = await mem.add("Prefers concise Python examples.")
+hits = await mem.search("coding preferences", k=3)
+await mem.update(entry_id, "Prefers concise async Python examples.")
+await mem.delete([entry_id])
+```
+
+## Entity Memory
+
+`EntityMemory` extracts, consolidates, and retrieves structured entities (`Entity`) by composing `Model` and `LongTermMemory`.
+
+```python
+from slimstack.memory import EntityMemory, LongTermMemory
+from slimstack.models import Model
+from slimstack.types.messages import Message
+
+em = EntityMemory(model=Model("gpt-4o-mini"), memory=ltm)
+await em.extract_and_store(Message(role="user", content="Alice leads the SlimStack project."))
+alice = await em.get("Alice")
+projects = await em.search("AI library", entity_type="project")
+```
+
+## Knowledge Graph Memory
+
+`KnowledgeGraphMemory` stores, extracts, queries, and traverses directed entity relationships (`Relation`) by composing `Model` and `LongTermMemory`.
+
+```python
+from slimstack.memory import KnowledgeGraphMemory
+from slimstack.types.messages import Message
+
+kg = KnowledgeGraphMemory(model=model, memory=ltm)
+await kg.add("SlimStack", "built_with", "Python")
+await kg.extract_and_store(Message(role="user", content="I work on SlimStack."))
+rels = await kg.traverse("User", depth=2)
+```
