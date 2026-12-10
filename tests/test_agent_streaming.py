@@ -370,3 +370,228 @@ async def test_astream_parallel_async_tools_preserve_order() -> None:
     turn2_messages = seen_histories[1]
     assert [m["tool_call_id"] for m in turn2_messages[-2:]] == ["call_a", "call_b"]
     assert [m["content"] for m in turn2_messages[-2:]] == ["A", "B"]
+
+
+@pytest.mark.asyncio
+async def test_astream_fragmented_ids_mixed_sync_async_limit_and_partial_failure() -> None:
+    """Fragmented IDs/names/args, mixed sync/async, concurrency limit, partial failures, and usage."""
+    import threading
+
+    lock = threading.Lock()
+    active = 0
+    max_active = 0
+
+    @tool
+    def sync_ok(x: int) -> str:
+        nonlocal active, max_active
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+        threading.Event().wait(0.01)
+        with lock:
+            active -= 1
+        return f"sync:{x}"
+
+    @tool
+    async def async_fail() -> str:
+        nonlocal active, max_active
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+        await asyncio.sleep(0)
+        with lock:
+            active -= 1
+        raise RuntimeError("async_boom")
+
+    turn = 0
+    seen_histories: list[list[dict[str, object]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal turn
+        turn += 1
+        body = json.loads(request.content.decode("utf-8"))
+        seen_histories.append(body["messages"])
+        if turn == 1:
+            return _sse_response(
+                [
+                    {"choices": [{"delta": {"content": "Checking... "}, "finish_reason": None}]},
+                    {
+                        "choices": [
+                            {
+                                "delta": {
+                                    "tool_calls": [
+                                        {"index": 0, "id": "call_", "function": {"name": "sync_", "arguments": '{"x":'}},
+                                        {"index": 1, "id": "id_", "function": {"name": "async_"}},
+                                        {"index": 2, "id": "id_unk", "function": {"name": "missing_tool", "arguments": "{}"}},
+                                    ]
+                                },
+                                "finish_reason": None,
+                            }
+                        ]
+                    },
+                    {
+                        "choices": [
+                            {
+                                "delta": {
+                                    "tool_calls": [
+                                        {"index": 0, "id": "0", "function": {"name": "ok", "arguments": " 42}"}},
+                                        {"index": 1, "id": "1", "function": {"name": "fail", "arguments": "{}"}},
+                                    ]
+                                },
+                                "finish_reason": "tool_calls",
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                    },
+                ]
+            )
+        return _sse_response(
+            [
+                {
+                    "choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 2, "total_tokens": 22},
+                }
+            ]
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    async with Model(model="gpt-4o-mini", api_key="test-key", client=client) as model:
+        agent = Agent(model=model, tools=[sync_ok, async_fail], max_tool_concurrency=2)
+        chunks = [c async for c in agent.astream("Run mixed")]
+
+    assert "".join(c.delta for c in chunks) == "Checking... Done."
+    usages = [c.usage for c in chunks if c.usage is not None]
+    assert len(usages) == 2
+    assert usages[0].total_tokens == 15
+    assert usages[1].total_tokens == 22
+    assert max_active <= 2
+
+    # Turn 2 history has all 3 tool messages in index order with reconstructed fragmented IDs
+    tool_msgs = seen_histories[1][-3:]
+    assert [m["tool_call_id"] for m in tool_msgs] == ["call_0", "id_1", "id_unk"]
+    assert tool_msgs[0]["content"] == "sync:42"
+    assert "async_boom" in str(tool_msgs[1]["content"])
+    assert "not registered" in str(tool_msgs[2]["content"])
+
+
+@pytest.mark.asyncio
+async def test_astream_consecutive_rounds_and_cancellation_behavior() -> None:
+    """Multi-round streaming tool calls work, and cancellation mid-tool or mid-stream leaves no orphans."""
+    @tool
+    async def step_tool(step: int) -> str:
+        await asyncio.sleep(0)
+        return f"step_{step}"
+
+    turn = 0
+
+    def multi_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal turn
+        turn += 1
+        if turn == 1:
+            return _sse_response(
+                [
+                    {
+                        "choices": [
+                            {
+                                "delta": {"tool_calls": [{"index": 0, "id": "t1", "function": {"name": "step_tool", "arguments": '{"step": 1}'}}]},
+                                "finish_reason": "tool_calls",
+                            }
+                        ]
+                    }
+                ]
+            )
+        if turn == 2:
+            return _sse_response(
+                [
+                    {
+                        "choices": [
+                            {
+                                "delta": {"tool_calls": [{"index": 0, "id": "t2", "function": {"name": "step_tool", "arguments": '{"step": 2}'}}]},
+                                "finish_reason": "tool_calls",
+                            }
+                        ]
+                    }
+                ]
+            )
+        return _sse_response([{"choices": [{"delta": {"content": "all_rounds_done"}, "finish_reason": "stop"}]}])
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(multi_handler))
+    async with Model(model="gpt-4o-mini", api_key="test-key", client=client) as model:
+        agent = Agent(model=model, tools=[step_tool])
+        chunks = [c async for c in agent.astream("Multi")]
+    assert turn == 3
+    assert "".join(c.delta for c in chunks) == "all_rounds_done"
+
+    # Cancellation during parallel tool execution in astream()
+    tool_started = asyncio.Event()
+
+    @tool
+    async def slow_tool() -> str:
+        tool_started.set()
+        await asyncio.sleep(10)
+        return "never"
+
+    def cancel_handler(request: httpx.Request) -> httpx.Response:
+        return _sse_response(
+            [
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {"index": 0, "id": "c0", "function": {"name": "slow_tool", "arguments": "{}"}},
+                                    {"index": 1, "id": "c1", "function": {"name": "slow_tool", "arguments": "{}"}},
+                                ]
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ]
+                }
+            ]
+        )
+
+    before_tasks = set(asyncio.all_tasks())
+    c_client = httpx.AsyncClient(transport=httpx.MockTransport(cancel_handler))
+    async with Model(model="gpt-4o-mini", api_key="test-key", client=c_client) as c_model:
+        c_agent = Agent(model=c_model, tools=[slow_tool], max_tool_concurrency=1)
+
+        async def consume() -> None:
+            async for _ in c_agent.astream("Cancel tools"):
+                pass
+
+        task = asyncio.create_task(consume())
+        await tool_started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    await asyncio.sleep(0)
+    assert (set(asyncio.all_tasks()) - before_tasks) == set()
+
+    # Incomplete streamed tool calls (stream closed early) are never executed
+    executed_incomplete = False
+
+    @tool
+    async def should_not_run() -> str:
+        nonlocal executed_incomplete
+        executed_incomplete = True
+        return "ran"
+
+    class PartialToolStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b'data: {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "p0", "function": {"name": "should_not_run", "arguments": "{\\"a\\":"}}]}}]}\n\n'
+            await asyncio.sleep(10)
+
+        async def aclose(self) -> None:
+            pass
+
+    p_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, stream=PartialToolStream()))
+    )
+    async with Model(model="gpt-4o-mini", api_key="test-key", client=p_client) as p_model:
+        p_agent = Agent(model=p_model, tools=[should_not_run])
+        gen = p_agent.astream("Partial")
+        _ = await anext(gen)
+        await gen.aclose()
+
+    assert executed_incomplete is False
