@@ -970,3 +970,199 @@ async def test_agent_cancellation_propagates_during_parallel_tools() -> None:
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
+
+
+@pytest.mark.asyncio
+async def test_agent_unlimited_concurrency_runs_all_tools_together() -> None:
+    """With max_tool_concurrency=None, all tool calls in a turn can run simultaneously."""
+    all_started = asyncio.Event()
+    started_count = 0
+
+    @tool
+    async def peer(idx: int) -> str:
+        nonlocal started_count
+        started_count += 1
+        if started_count == 4:
+            all_started.set()
+        await all_started.wait()
+        return f"p{idx}"
+
+    tool_calls = [
+        {"id": f"c_{i}", "type": "function", "function": {"name": "peer", "arguments": json.dumps({"idx": i})}}
+        for i in range(4)
+    ]
+    mock_responses = [
+        {"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": tool_calls}}]},
+        {"choices": [{"message": {"role": "assistant", "content": "all4"}}]},
+    ]
+    model = _make_mock_model(mock_responses)
+    agent = Agent(model=model, tools=[peer], max_tool_concurrency=None)
+    result = await asyncio.wait_for(agent.run("Go"), timeout=2.0)
+    assert result.content == "all4"
+    assert [m.content for m in result.messages[2:6]] == ["p0", "p1", "p2", "p3"]
+
+
+@pytest.mark.asyncio
+async def test_agent_semaphore_released_on_failure_and_across_turns() -> None:
+    """Permits are released when tools fail and across repeated multi-turn batches."""
+    calls_seen: list[str] = []
+
+    @tool
+    async def flaky(tag: str) -> str:
+        calls_seen.append(tag)
+        if tag.startswith("fail"):
+            raise RuntimeError(f"err:{tag}")
+        return f"ok:{tag}"
+
+    mock_responses = [
+        # Turn 1: 3 calls with max_tool_concurrency=1; first two fail, third must still acquire permit
+        {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {"id": "t1_1", "type": "function", "function": {"name": "flaky", "arguments": '{"tag": "fail1"}'}},
+                            {"id": "t1_2", "type": "function", "function": {"name": "flaky", "arguments": '{"tag": "fail2"}'}},
+                            {"id": "t1_3", "type": "function", "function": {"name": "flaky", "arguments": '{"tag": "pass1"}'}},
+                        ],
+                    }
+                }
+            ]
+        },
+        # Turn 2: another batch to confirm no permit leak across turns
+        {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {"id": "t2_1", "type": "function", "function": {"name": "flaky", "arguments": '{"tag": "pass2"}'}},
+                        ],
+                    }
+                }
+            ]
+        },
+        {"choices": [{"message": {"role": "assistant", "content": "done"}}]},
+    ]
+
+    model = _make_mock_model(mock_responses)
+    agent = Agent(model=model, tools=[flaky], max_tool_concurrency=1)
+    result = await asyncio.wait_for(agent.run("Run batches"), timeout=2.0)
+
+    assert result.content == "done"
+    assert calls_seen == ["fail1", "fail2", "pass1", "pass2"]
+    assert "err:fail1" in (result.messages[2].content or "")
+    assert "err:fail2" in (result.messages[3].content or "")
+    assert result.messages[4].content == "ok:pass1"
+    assert result.messages[6].content == "ok:pass2"
+
+
+@pytest.mark.asyncio
+async def test_agent_cancellation_with_pending_tasks_leaves_no_orphans_or_corrupt_history() -> None:
+    """Cancelling while one task runs and others wait on Semaphore cleans up all tasks and preserves caller history."""
+    running_entered = asyncio.Event()
+    cleanup_flags: list[str] = []
+
+    @tool
+    async def gated(label: str) -> str:
+        if label == "first":
+            running_entered.set()
+        try:
+            await asyncio.sleep(10)
+            return label
+        except asyncio.CancelledError:
+            cleanup_flags.append(label)
+            raise
+
+    mock_responses = [
+        {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {"id": "c1", "type": "function", "function": {"name": "gated", "arguments": '{"label": "first"}'}},
+                            {"id": "c2", "type": "function", "function": {"name": "gated", "arguments": '{"label": "second"}'}},
+                            {"id": "c3", "type": "function", "function": {"name": "gated", "arguments": '{"label": "third"}'}},
+                        ],
+                    }
+                }
+            ]
+        }
+    ]
+
+    caller_history = [Message(role="user", content="Cancel batch")]
+    snapshot = list(caller_history)
+    before_tasks = set(asyncio.all_tasks())
+
+    model = _make_mock_model(mock_responses)
+    agent = Agent(model=model, tools=[gated], max_tool_concurrency=1)
+
+    task = asyncio.create_task(agent.run(caller_history))
+    await running_entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    # Let event loop settle one tick and verify no orphaned tasks remain
+    await asyncio.sleep(0)
+    after_tasks = set(asyncio.all_tasks()) - before_tasks
+    assert after_tasks == set()
+    assert cleanup_flags == ["first"]
+    assert caller_history == snapshot
+
+
+@pytest.mark.asyncio
+async def test_agent_mixed_sync_async_tools_under_concurrency_limit() -> None:
+    """Mixed sync (worker thread) and async tools respect max_tool_concurrency."""
+    import threading
+
+    lock = threading.Lock()
+    active = 0
+    max_active = 0
+
+    @tool
+    def sync_work(val: int) -> str:
+        nonlocal active, max_active
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+        threading.Event().wait(0.01)
+        with lock:
+            active -= 1
+        return f"s:{val}"
+
+    @tool
+    async def async_work(val: int) -> str:
+        nonlocal active, max_active
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        with lock:
+            active -= 1
+        return f"a:{val}"
+
+    tool_calls = [
+        {"id": "c0", "type": "function", "function": {"name": "sync_work", "arguments": '{"val": 0}'}},
+        {"id": "c1", "type": "function", "function": {"name": "async_work", "arguments": '{"val": 1}'}},
+        {"id": "c2", "type": "function", "function": {"name": "sync_work", "arguments": '{"val": 2}'}},
+        {"id": "c3", "type": "function", "function": {"name": "async_work", "arguments": '{"val": 3}'}},
+    ]
+    mock_responses = [
+        {"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": tool_calls}}]},
+        {"choices": [{"message": {"role": "assistant", "content": "mixed_done"}}]},
+    ]
+
+    model = _make_mock_model(mock_responses)
+    agent = Agent(model=model, tools=[sync_work, async_work], max_tool_concurrency=2)
+    result = await asyncio.wait_for(agent.run("Mix"), timeout=2.0)
+
+    assert result.content == "mixed_done"
+    assert max_active <= 2
+    assert [m.content for m in result.messages[2:6]] == ["s:0", "a:1", "s:2", "a:3"]
