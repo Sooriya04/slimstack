@@ -9,9 +9,15 @@ from typing import Any, Callable
 
 from pydantic import BaseModel, ConfigDict
 
-from slimstack.context import reduce_context
+from slimstack.context import (
+    load_memory_messages,
+    merge_memory_history,
+    persist_memory_turn,
+    reduce_context,
+    validate_memory,
+)
 from slimstack.models import Model
-from slimstack.tokens import TokenCounter
+from slimstack.tokens import ContextBudgetExceededError, TokenCounter
 from slimstack.tools.decorators import Tool
 from slimstack.tools.registry import ToolRegistry
 from slimstack.types.engine import ModelResponse, StreamChunk
@@ -52,6 +58,7 @@ class Agent:
         max_context_tokens: int | None = None,
         reserve_output_tokens: int = 0,
         token_counter: TokenCounter | None = None,
+        memory: Any | None = None,
     ) -> None:
         self.model = model
         if isinstance(tools, ToolRegistry):
@@ -88,10 +95,12 @@ class Agent:
             )
         if token_counter is not None and not callable(token_counter):
             raise TypeError("token_counter must be callable or None.")
+        validate_memory(memory)
 
         self.max_context_tokens = max_context_tokens
         self.reserve_output_tokens = reserve_output_tokens
         self.token_counter = token_counter
+        self.memory = memory
 
     @property
     def available_input_tokens(self) -> int | None:
@@ -104,30 +113,63 @@ class Agent:
         self,
         history: Sequence[Message],
         tool_schemas: Sequence[dict[str, Any]] | None,
+        fallback_history: Sequence[Message] | None = None,
     ) -> list[Message]:
         if self.max_context_tokens is None:
             return list(history)
-        return reduce_context(
-            history,
-            max_context_tokens=self.max_context_tokens,
-            reserve_output_tokens=self.reserve_output_tokens,
-            tools=tool_schemas,
-            token_counter=self.token_counter,
-        )
+        try:
+            return reduce_context(
+                history,
+                max_context_tokens=self.max_context_tokens,
+                reserve_output_tokens=self.reserve_output_tokens,
+                tools=tool_schemas,
+                token_counter=self.token_counter,
+            )
+        except ContextBudgetExceededError:
+            if fallback_history is not None and len(fallback_history) < len(history):
+                return reduce_context(
+                    fallback_history,
+                    max_context_tokens=self.max_context_tokens,
+                    reserve_output_tokens=self.reserve_output_tokens,
+                    tools=tool_schemas,
+                    token_counter=self.token_counter,
+                )
+            raise
 
-    def _prepare_history(self, input_or_messages: str | Sequence[Message]) -> list[Message]:
+    def _split_caller_history(
+        self, input_or_messages: str | Sequence[Message]
+    ) -> tuple[list[Message], list[Message]]:
         if isinstance(input_or_messages, str):
-            history: list[Message] = [Message(role="user", content=input_or_messages)]
+            caller_msgs = [Message(role="user", content=input_or_messages)]
         else:
-            history = list(input_or_messages)
+            caller_msgs = list(input_or_messages)
 
-        if not history:
+        if not caller_msgs:
             raise ValueError("Cannot run agent with empty message history.")
 
-        # Prepend system prompt if provided and not already present
-        if self.system_prompt and history[0].role != "system":
-            history.insert(0, Message(role="system", content=self.system_prompt))
-        return history
+        leading_sys: list[Message] = []
+        idx = 0
+        while idx < len(caller_msgs) and caller_msgs[idx].role == "system":
+            leading_sys.append(caller_msgs[idx])
+            idx += 1
+
+        if not leading_sys and self.system_prompt:
+            leading_sys.append(Message(role="system", content=self.system_prompt))
+
+        return leading_sys, caller_msgs[idx:]
+
+    async def _init_run_history(
+        self, input_or_messages: str | Sequence[Message]
+    ) -> tuple[list[Message], list[Message], list[Message]]:
+        """Build initial working history, fallback history, and new turn messages to persist."""
+        leading_sys, caller_non_sys = self._split_caller_history(input_or_messages)
+        if self.memory is None:
+            full = [*leading_sys, *caller_non_sys]
+            return full, full, list(caller_non_sys)
+
+        mem_msgs = await load_memory_messages(self.memory)
+        full, without_mem_sys = merge_memory_history(leading_sys, mem_msgs, caller_non_sys)
+        return full, without_mem_sys, list(caller_non_sys)
 
     @staticmethod
     def _reconstruct_tool_calls(
@@ -179,7 +221,8 @@ class Agent:
         **kwargs: Any,
     ) -> AgentResult:
         """Run the agent loop until the model returns text or max_iterations is reached."""
-        history = self._prepare_history(input_or_messages)
+        history, fallback_base, turn_messages = await self._init_run_history(input_or_messages)
+        fallback_added: list[Message] = []
 
         iteration = 0
         last_response: ModelResponse | None = None
@@ -187,7 +230,11 @@ class Agent:
         while iteration < self.max_iterations:
             iteration += 1
             tool_schemas = self.tools.get_schemas() if len(self.tools) > 0 else None
-            request_history = self._prepare_context(history, tool_schemas)
+            request_history = self._prepare_context(
+                history,
+                tool_schemas,
+                fallback_history=[*fallback_base, *fallback_added],
+            )
 
             last_response = await self.model.agenerate(
                 request_history,
@@ -195,9 +242,12 @@ class Agent:
                 **kwargs,
             )
             history.append(last_response.message)
+            turn_messages.append(last_response.message)
+            fallback_added.append(last_response.message)
 
             # If model returned no tool calls, generation is complete
             if not last_response.message.tool_calls:
+                await persist_memory_turn(self.memory, turn_messages)
                 return AgentResult(
                     response=last_response,
                     messages=tuple(history),
@@ -206,12 +256,14 @@ class Agent:
                 )
 
             # Execute all requested tool calls concurrently, preserving order
-            history.extend(
-                await self._execute_tool_calls(last_response.message.tool_calls)
-            )
+            tool_msgs = await self._execute_tool_calls(last_response.message.tool_calls)
+            history.extend(tool_msgs)
+            turn_messages.extend(tool_msgs)
+            fallback_added.extend(tool_msgs)
 
         # Iteration limit reached without terminal text response
         assert last_response is not None
+        await persist_memory_turn(self.memory, turn_messages)
         return AgentResult(
             response=last_response,
             messages=tuple(history),
@@ -225,13 +277,18 @@ class Agent:
         **kwargs: Any,
     ) -> AsyncIterator[StreamChunk]:
         """Stream model chunks across tool-calling turns until completion or max_iterations."""
-        history = self._prepare_history(input_or_messages)
+        history, fallback_base, turn_messages = await self._init_run_history(input_or_messages)
+        fallback_added: list[Message] = []
         iteration = 0
 
         while iteration < self.max_iterations:
             iteration += 1
             tool_schemas = self.tools.get_schemas() if len(self.tools) > 0 else None
-            request_history = self._prepare_context(history, tool_schemas)
+            request_history = self._prepare_context(
+                history,
+                tool_schemas,
+                fallback_history=[*fallback_base, *fallback_added],
+            )
 
             text_parts: list[str] = []
             tc_accum: dict[int, dict[str, Any]] = {}
@@ -257,17 +314,24 @@ class Agent:
                 await stream.aclose()
 
             tool_calls = self._reconstruct_tool_calls(tc_accum)
-            history.append(
-                Message(
-                    role="assistant",
-                    content="".join(text_parts) or None,
-                    tool_calls=tool_calls,
-                )
+            assistant_msg = Message(
+                role="assistant",
+                content="".join(text_parts) or None,
+                tool_calls=tool_calls,
             )
+            history.append(assistant_msg)
+            turn_messages.append(assistant_msg)
+            fallback_added.append(assistant_msg)
             if not tool_calls:
+                await persist_memory_turn(self.memory, turn_messages)
                 return
 
-            history.extend(await self._execute_tool_calls(tool_calls))
+            tool_msgs = await self._execute_tool_calls(tool_calls)
+            history.extend(tool_msgs)
+            turn_messages.extend(tool_msgs)
+            fallback_added.extend(tool_msgs)
+
+        await persist_memory_turn(self.memory, turn_messages)
 
 
 async def run_agent(
@@ -280,6 +344,7 @@ async def run_agent(
     max_context_tokens: int | None = None,
     reserve_output_tokens: int = 0,
     token_counter: TokenCounter | None = None,
+    memory: Any | None = None,
     **kwargs: Any,
 ) -> AgentResult:
     """Convenience helper to run an agent loop in a single asynchronous call."""
@@ -292,5 +357,6 @@ async def run_agent(
         max_context_tokens=max_context_tokens,
         reserve_output_tokens=reserve_output_tokens,
         token_counter=token_counter,
+        memory=memory,
     )
     return await agent.run(input_or_messages, **kwargs)
