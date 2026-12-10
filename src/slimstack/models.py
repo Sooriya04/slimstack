@@ -10,7 +10,7 @@ import httpx
 from pydantic import ValidationError
 
 from slimstack._http import _AsyncHTTPClientMixin
-from slimstack.types.engine import ModelResponse, StreamChunk, Usage
+from slimstack.types.engine import ModelResponse, StreamChunk, ToolCallDelta, Usage
 from slimstack.types.messages import Message, ToolCall
 
 
@@ -239,6 +239,7 @@ class Model(_AsyncHTTPClientMixin):
 
                     choices = chunk_data.get("choices", [])
                     delta_content = ""
+                    delta_tool_calls: tuple[ToolCallDelta, ...] | None = None
                     finish_reason = None
                     if choices and isinstance(choices, list):
                         first_choice = choices[0]
@@ -246,12 +247,36 @@ class Model(_AsyncHTTPClientMixin):
                             delta = first_choice.get("delta", {})
                             if isinstance(delta, dict):
                                 delta_content = delta.get("content") or ""
+                                raw_tcs = delta.get("tool_calls")
+                                if raw_tcs and isinstance(raw_tcs, list):
+                                    parsed_tcs: list[ToolCallDelta] = []
+                                    for item in raw_tcs:
+                                        if not isinstance(item, dict):
+                                            continue
+                                        idx = item.get("index", 0)
+                                        if isinstance(idx, bool) or not isinstance(idx, int) or idx < 0:
+                                            continue
+                                        fn = item.get("function")
+                                        fn_dict = fn if isinstance(fn, dict) else {}
+                                        parsed_tcs.append(
+                                            ToolCallDelta(
+                                                index=idx,
+                                                id=item.get("id") if isinstance(item.get("id"), str) else None,
+                                                name=fn_dict.get("name") if isinstance(fn_dict.get("name"), str) else None,
+                                                arguments_delta=fn_dict.get("arguments")
+                                                if isinstance(fn_dict.get("arguments"), str)
+                                                else None,
+                                            )
+                                        )
+                                    if parsed_tcs:
+                                        delta_tool_calls = tuple(parsed_tcs)
                             finish_reason = first_choice.get("finish_reason")
 
                     chunk_usage = self._parse_usage(chunk_data.get("usage"))
 
                     yield StreamChunk(
                         delta=delta_content,
+                        tool_calls=delta_tool_calls,
                         finish_reason=finish_reason,
                         usage=chunk_usage,
                     )

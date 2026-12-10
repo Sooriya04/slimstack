@@ -1,7 +1,7 @@
 """Public type definitions for SlimStack."""
 
 from slimstack.types.documents import Chunk, Document
-from slimstack.types.engine import ModelResponse, StreamChunk, Usage
+from slimstack.types.engine import ModelResponse, StreamChunk, ToolCallDelta, Usage
 from slimstack.types.messages import Message, Role, ToolCall
 
 __all__ = [
@@ -12,5 +12,6 @@ __all__ = [
     "Role",
     "StreamChunk",
     "ToolCall",
+    "ToolCallDelta",
     "Usage",
 ]

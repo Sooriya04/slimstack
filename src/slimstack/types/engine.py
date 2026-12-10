@@ -26,11 +26,23 @@ class ModelResponse(BaseModel):
     usage: Usage | None = None
 
 
+class ToolCallDelta(BaseModel):
+    """An incremental tool-call fragment emitted during streaming."""
+
+    model_config = ConfigDict(frozen=True)
+
+    index: int = Field(ge=0)
+    id: str | None = None
+    name: str | None = None
+    arguments_delta: str | None = None
+
+
 class StreamChunk(BaseModel):
     """A streaming token or metadata delta produced during model generation."""
 
     model_config = ConfigDict(frozen=True)
 
     delta: str
+    tool_calls: tuple[ToolCallDelta, ...] | None = None
     finish_reason: str | None = None
     usage: Usage | None = None

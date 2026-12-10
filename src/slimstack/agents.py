@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import json
+from collections.abc import AsyncIterator, Sequence
 from typing import Any, Callable
 
 from pydantic import BaseModel, ConfigDict
@@ -10,8 +11,8 @@ from pydantic import BaseModel, ConfigDict
 from slimstack.models import Model
 from slimstack.tools.decorators import Tool
 from slimstack.tools.registry import ToolRegistry
-from slimstack.types.engine import ModelResponse
-from slimstack.types.messages import Message
+from slimstack.types.engine import ModelResponse, StreamChunk
+from slimstack.types.messages import Message, ToolCall
 
 
 class AgentResult(BaseModel):
@@ -58,12 +59,7 @@ class Agent:
             raise ValueError("max_iterations must be at least 1.")
         self.max_iterations = max_iterations
 
-    async def run(
-        self,
-        input_or_messages: str | Sequence[Message],
-        **kwargs: Any,
-    ) -> AgentResult:
-        """Run the agent loop until the model returns text or max_iterations is reached."""
+    def _prepare_history(self, input_or_messages: str | Sequence[Message]) -> list[Message]:
         if isinstance(input_or_messages, str):
             history: list[Message] = [Message(role="user", content=input_or_messages)]
         else:
@@ -73,9 +69,41 @@ class Agent:
             raise ValueError("Cannot run agent with empty message history.")
 
         # Prepend system prompt if provided and not already present
-        if self.system_prompt:
-            if history[0].role != "system":
-                history.insert(0, Message(role="system", content=self.system_prompt))
+        if self.system_prompt and history[0].role != "system":
+            history.insert(0, Message(role="system", content=self.system_prompt))
+        return history
+
+    @staticmethod
+    def _reconstruct_tool_calls(
+        accum: dict[int, dict[str, Any]],
+    ) -> tuple[ToolCall, ...] | None:
+        if not accum:
+            return None
+        calls: list[ToolCall] = []
+        for idx in sorted(accum):
+            entry = accum[idx]
+            raw_args = "".join(entry["args"]) or "{}"
+            try:
+                parsed = json.loads(raw_args)
+                arguments = parsed if isinstance(parsed, dict) else {"raw": parsed}
+            except Exception:
+                arguments = {"raw": raw_args}
+            calls.append(
+                ToolCall(
+                    id=entry["id"] or f"call_{idx}",
+                    name=entry["name"],
+                    arguments=arguments,
+                )
+            )
+        return tuple(calls)
+
+    async def run(
+        self,
+        input_or_messages: str | Sequence[Message],
+        **kwargs: Any,
+    ) -> AgentResult:
+        """Run the agent loop until the model returns text or max_iterations is reached."""
+        history = self._prepare_history(input_or_messages)
 
         iteration = 0
         last_response: ModelResponse | None = None
@@ -113,6 +141,57 @@ class Agent:
             iterations=iteration,
             max_iterations_reached=True,
         )
+
+    async def astream(
+        self,
+        input_or_messages: str | Sequence[Message],
+        **kwargs: Any,
+    ) -> AsyncIterator[StreamChunk]:
+        """Stream model chunks across tool-calling turns until completion or max_iterations."""
+        history = self._prepare_history(input_or_messages)
+        iteration = 0
+
+        while iteration < self.max_iterations:
+            iteration += 1
+            tool_schemas = self.tools.get_schemas() if len(self.tools) > 0 else None
+
+            text_parts: list[str] = []
+            tc_accum: dict[int, dict[str, Any]] = {}
+
+            stream = self.model.astream(history, tools=tool_schemas, **kwargs)
+            try:
+                async for chunk in stream:
+                    if chunk.delta:
+                        text_parts.append(chunk.delta)
+                    if chunk.tool_calls:
+                        for tc_delta in chunk.tool_calls:
+                            entry = tc_accum.setdefault(
+                                tc_delta.index, {"id": "", "name": "", "args": []}
+                            )
+                            if tc_delta.id:
+                                entry["id"] += tc_delta.id
+                            if tc_delta.name:
+                                entry["name"] += tc_delta.name
+                            if tc_delta.arguments_delta:
+                                entry["args"].append(tc_delta.arguments_delta)
+                    yield chunk
+            finally:
+                await stream.aclose()
+
+            tool_calls = self._reconstruct_tool_calls(tc_accum)
+            history.append(
+                Message(
+                    role="assistant",
+                    content="".join(text_parts) or None,
+                    tool_calls=tool_calls,
+                )
+            )
+            if not tool_calls:
+                return
+
+            for tool_call in tool_calls:
+                tool_msg = await self.tools.aexecute_to_message(tool_call)
+                history.append(tool_msg)
 
 
 async def run_agent(
