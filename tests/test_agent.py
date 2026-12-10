@@ -755,3 +755,218 @@ async def test_agent_propagates_model_error_mid_loop() -> None:
     with pytest.raises(ModelError) as exc_info:
         await agent.run("Go")
     assert exc_info.value.status_code == 500
+
+
+@pytest.mark.asyncio
+async def test_agent_parallel_async_tools_and_order_preservation() -> None:
+    """Multiple async tools run concurrently, yet tool messages preserve original call order."""
+    first_started = asyncio.Event()
+    second_done = asyncio.Event()
+    completion_order: list[str] = []
+
+    @tool
+    async def slow_first(label: str) -> str:
+        first_started.set()
+        await second_done.wait()
+        completion_order.append(label)
+        return f"res:{label}"
+
+    @tool
+    async def fast_second(label: str) -> str:
+        await first_started.wait()
+        completion_order.append(label)
+        second_done.set()
+        return f"res:{label}"
+
+    mock_responses = [
+        {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_first",
+                                "type": "function",
+                                "function": {"name": "slow_first", "arguments": '{"label": "A"}'},
+                            },
+                            {
+                                "id": "call_second",
+                                "type": "function",
+                                "function": {"name": "fast_second", "arguments": '{"label": "B"}'},
+                            },
+                        ],
+                    }
+                }
+            ]
+        },
+        {"choices": [{"message": {"role": "assistant", "content": "done"}}]},
+    ]
+
+    model = _make_mock_model(mock_responses)
+    agent = Agent(model=model, tools=[slow_first, fast_second])
+    result = await asyncio.wait_for(agent.run("Run both"), timeout=2.0)
+
+    # fast_second finished before slow_first (proving overlap & out-of-order completion)
+    assert completion_order == ["B", "A"]
+    # History preserves original model-provided tool_calls order and IDs
+    assert result.messages[2].role == "tool"
+    assert result.messages[2].tool_call_id == "call_first"
+    assert result.messages[2].content == "res:A"
+    assert result.messages[3].role == "tool"
+    assert result.messages[3].tool_call_id == "call_second"
+    assert result.messages[3].content == "res:B"
+
+
+@pytest.mark.asyncio
+async def test_agent_multiple_calls_to_same_tool_and_error_isolation() -> None:
+    """Duplicate tool names in one turn and isolated failures map to exact tool_call_ids."""
+    started = 0
+    both_started = asyncio.Event()
+
+    @tool
+    async def lookup(key: str) -> str:
+        nonlocal started
+        started += 1
+        if started == 2:
+            both_started.set()
+        await both_started.wait()
+        if key == "bad":
+            raise RuntimeError("boom")
+        return f"val:{key}"
+
+    mock_responses = [
+        {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "lookup", "arguments": '{"key": "k1"}'},
+                            },
+                            {
+                                "id": "call_2",
+                                "type": "function",
+                                "function": {"name": "lookup", "arguments": '{"key": "bad"}'},
+                            },
+                            {
+                                "id": "call_3",
+                                "type": "function",
+                                "function": {"name": "lookup", "arguments": '{"key": "k3"}'},
+                            },
+                        ],
+                    }
+                }
+            ]
+        },
+        {"choices": [{"message": {"role": "assistant", "content": "recovered"}}]},
+    ]
+
+    model = _make_mock_model(mock_responses)
+    agent = Agent(model=model, tools=[lookup])
+    result = await asyncio.wait_for(agent.run("Lookup 3"), timeout=2.0)
+
+    assert result.content == "recovered"
+    assert [m.tool_call_id for m in result.messages[2:5]] == ["call_1", "call_2", "call_3"]
+    assert result.messages[2].content == "val:k1"
+    assert "boom" in (result.messages[3].content or "")
+    assert result.messages[4].content == "val:k3"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit,expected_max", [(2, 2), (1, 1)])
+async def test_agent_max_tool_concurrency_enforcement(limit: int, expected_max: int) -> None:
+    """max_tool_concurrency bounds active concurrent tool executions (1 = sequential)."""
+    active = 0
+    max_active = 0
+
+    @tool
+    async def work(item: int) -> int:
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        active -= 1
+        return item * 10
+
+    tool_calls = [
+        {"id": f"c_{i}", "type": "function", "function": {"name": "work", "arguments": json.dumps({"item": i})}}
+        for i in range(4)
+    ]
+    mock_responses = [
+        {"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": tool_calls}}]},
+        {"choices": [{"message": {"role": "assistant", "content": "ok"}}]},
+    ]
+
+    model = _make_mock_model(mock_responses)
+    agent = Agent(model=model, tools=[work], max_tool_concurrency=limit)
+    result = await agent.run("Go")
+
+    assert max_active == expected_max
+    assert [m.content for m in result.messages[2:6]] == ["0", "10", "20", "30"]
+
+
+@pytest.mark.asyncio
+async def test_agent_invalid_max_tool_concurrency_and_run_agent_compat() -> None:
+    model = _make_mock_model(
+        [{"choices": [{"message": {"role": "assistant", "content": "hi"}}]}]
+    )
+    with pytest.raises(ValueError, match="max_tool_concurrency"):
+        Agent(model=model, max_tool_concurrency=0)
+    with pytest.raises(ValueError, match="max_tool_concurrency"):
+        Agent(model=model, max_tool_concurrency=-2)
+    with pytest.raises(ValueError, match="max_tool_concurrency"):
+        await run_agent(model, "Hi", max_tool_concurrency=0)
+
+    # Backward compatibility: run_agent without max_tool_concurrency
+    res = await run_agent(model, "Hi")
+    assert res.content == "hi"
+
+    # run_agent with explicit max_tool_concurrency
+    model2 = _make_mock_model(
+        [{"choices": [{"message": {"role": "assistant", "content": "ok"}}]}]
+    )
+    res2 = await run_agent(model2, "Hi", max_tool_concurrency=2)
+    assert res2.content == "ok"
+
+
+@pytest.mark.asyncio
+async def test_agent_cancellation_propagates_during_parallel_tools() -> None:
+    started = asyncio.Event()
+
+    @tool
+    async def hang() -> str:
+        started.set()
+        await asyncio.sleep(10)
+        return "never"
+
+    mock_responses = [
+        {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {"id": "c1", "type": "function", "function": {"name": "hang", "arguments": "{}"}},
+                            {"id": "c2", "type": "function", "function": {"name": "hang", "arguments": "{}"}},
+                        ],
+                    }
+                }
+            ]
+        }
+    ]
+    model = _make_mock_model(mock_responses)
+    agent = Agent(model=model, tools=[hang])
+
+    task = asyncio.create_task(agent.run("Cancel me"))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task

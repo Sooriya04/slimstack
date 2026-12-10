@@ -1,6 +1,9 @@
 """Tests for ToolRegistry and tool execution."""
 
+import asyncio
+import contextvars
 import json
+import threading
 from typing import Any
 
 from pydantic import BaseModel
@@ -390,4 +393,143 @@ def test_tool_execution_with_nested_pydantic_model() -> None:
     assert res.success is True
     assert res.content == "Recorded Berlin at (52.52, 13.405)"
     assert res.raw_output == "Recorded Berlin at (52.52, 13.405)"
+
+
+@pytest.mark.asyncio
+async def test_aexecute_offloads_sync_tool_to_worker_thread_and_preserves_contextvars() -> None:
+    """Sync tools run via asyncio.to_thread with args, return value, and contextvars preserved."""
+    trace_id: contextvars.ContextVar[str] = contextvars.ContextVar("trace_id", default="unset")
+    loop_thread_id = threading.get_ident()
+    observed: dict[str, Any] = {}
+
+    @tool
+    def sync_pos(a: int, /, b: str = "x") -> dict[str, Any]:
+        observed["thread_id"] = threading.get_ident()
+        observed["trace_id"] = trace_id.get()
+        return {"a": a, "b": b}
+
+    registry = ToolRegistry([sync_pos])
+    token = trace_id.set("req-123")
+    try:
+        res = await registry.aexecute(
+            ToolCall(id="c_sync", name="sync_pos", arguments={"a": 7, "b": "ok"})
+        )
+    finally:
+        trace_id.reset(token)
+
+    assert res.success is True
+    assert res.raw_output == {"a": 7, "b": "ok"}
+    assert observed["thread_id"] != loop_thread_id
+    assert observed["trace_id"] == "req-123"
+
+    # Synchronous execute() still runs on the caller thread
+    sync_res = registry.execute(ToolCall(id="c_sync_direct", name="sync_pos", arguments={"a": 3}))
+    assert sync_res.success is True
+    assert observed["thread_id"] == loop_thread_id
+
+
+@pytest.mark.asyncio
+async def test_aexecute_blocking_sync_tools_run_concurrently_without_blocking_loop() -> None:
+    """Two blocking sync tools rendezvous via threading.Barrier while event loop stays responsive."""
+    barrier = threading.Barrier(2, timeout=2.0)
+
+    @tool
+    def blocking_sync(label: str) -> str:
+        barrier.wait()
+        return f"done:{label}"
+
+    @tool
+    async def async_ping() -> str:
+        await asyncio.sleep(0)
+        return "pong"
+
+    registry = ToolRegistry([blocking_sync, async_ping])
+
+    r1, r2, r3 = await asyncio.wait_for(
+        asyncio.gather(
+            registry.aexecute(ToolCall(id="c1", name="blocking_sync", arguments={"label": "1"})),
+            registry.aexecute(ToolCall(id="c2", name="blocking_sync", arguments={"label": "2"})),
+            registry.aexecute(ToolCall(id="c3", name="async_ping", arguments={})),
+        ),
+        timeout=2.0,
+    )
+
+    assert r1.success is True and r1.content == "done:1"
+    assert r2.success is True and r2.content == "done:2"
+    assert r3.success is True and r3.content == "pong"
+
+
+@pytest.mark.asyncio
+async def test_aexecute_mixed_sync_and_async_concurrency() -> None:
+    """A blocking sync tool waiting on an async tool does not deadlock the event loop."""
+    sync_entered = threading.Event()
+    async_ran = threading.Event()
+
+    @tool
+    def wait_for_async() -> str:
+        sync_entered.set()
+        assert async_ran.wait(timeout=2.0), "Async tool was blocked by sync tool"
+        return "sync_ok"
+
+    @tool
+    async def trigger_from_loop() -> str:
+        while not sync_entered.is_set():
+            await asyncio.sleep(0)
+        async_ran.set()
+        return "async_ok"
+
+    registry = ToolRegistry([wait_for_async, trigger_from_loop])
+    res_sync, res_async = await asyncio.wait_for(
+        asyncio.gather(
+            registry.aexecute(ToolCall(id="cs", name="wait_for_async", arguments={})),
+            registry.aexecute(ToolCall(id="ca", name="trigger_from_loop", arguments={})),
+        ),
+        timeout=2.0,
+    )
+
+    assert res_sync.success is True and res_sync.content == "sync_ok"
+    assert res_async.success is True and res_async.content == "async_ok"
+
+
+@pytest.mark.asyncio
+async def test_aexecute_sync_worker_exception_isolated_in_tool_result() -> None:
+    """Exceptions raised in a worker thread are caught and formatted into ToolResult."""
+
+    @tool
+    def explode() -> str:
+        raise ValueError("worker failure")
+
+    registry = ToolRegistry([explode])
+    res = await registry.aexecute(ToolCall(id="c_err", name="explode", arguments={}))
+    assert res.success is False
+    assert res.error == "worker failure"
+    assert "Error executing tool 'explode': worker failure" == res.content
+
+
+@pytest.mark.asyncio
+async def test_aexecute_sync_cancellation_propagates() -> None:
+    """Cancelling an awaiting sync tool task raises CancelledError without swallowing it."""
+    started = threading.Event()
+    release = threading.Event()
+
+    @tool
+    def slow_sync() -> str:
+        started.set()
+        release.wait(timeout=2.0)
+        return "finished"
+
+    registry = ToolRegistry([slow_sync])
+    task = asyncio.create_task(
+        registry.aexecute(ToolCall(id="c_cancel", name="slow_sync", arguments={}))
+    )
+
+    while not started.is_set():
+        await asyncio.sleep(0)
+
+    task.cancel()
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        release.set()
 

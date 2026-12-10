@@ -309,3 +309,64 @@ async def test_astream_empty_history_concurrent_isolation_and_task_cancel() -> N
         with pytest.raises(asyncio.CancelledError):
             await task
         assert closed is True
+
+
+@pytest.mark.asyncio
+async def test_astream_parallel_async_tools_preserve_order() -> None:
+    """Agent.astream() executes reconstructed tool calls concurrently and preserves order in history."""
+    first_started = asyncio.Event()
+    second_done = asyncio.Event()
+    completion_order: list[str] = []
+
+    @tool
+    async def slow_a() -> str:
+        first_started.set()
+        await second_done.wait()
+        completion_order.append("a")
+        return "A"
+
+    @tool
+    async def fast_b() -> str:
+        await first_started.wait()
+        completion_order.append("b")
+        second_done.set()
+        return "B"
+
+    turn = 0
+    seen_histories: list[list[dict[str, object]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal turn
+        turn += 1
+        body = json.loads(request.content.decode("utf-8"))
+        seen_histories.append(body["messages"])
+        if turn == 1:
+            return _sse_response(
+                [
+                    {
+                        "choices": [
+                            {
+                                "delta": {
+                                    "tool_calls": [
+                                        {"index": 0, "id": "call_a", "function": {"name": "slow_a", "arguments": "{}"}},
+                                        {"index": 1, "id": "call_b", "function": {"name": "fast_b", "arguments": "{}"}},
+                                    ]
+                                },
+                                "finish_reason": "tool_calls",
+                            }
+                        ]
+                    }
+                ]
+            )
+        return _sse_response([{"choices": [{"delta": {"content": "done"}, "finish_reason": "stop"}]}])
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    async with Model(model="gpt-4o-mini", api_key="test-key", client=client) as model:
+        agent = Agent(model=model, tools=[slow_a, fast_b])
+        chunks = [c async for c in agent.astream("Go")]
+
+    assert "".join(c.delta for c in chunks) == "done"
+    assert completion_order == ["b", "a"]
+    turn2_messages = seen_histories[1]
+    assert [m["tool_call_id"] for m in turn2_messages[-2:]] == ["call_a", "call_b"]
+    assert [m["content"] for m in turn2_messages[-2:]] == ["A", "B"]

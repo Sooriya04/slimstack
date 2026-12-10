@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import inspect
 import re
@@ -137,7 +138,7 @@ class Tool:
         args = [kw.pop(name) for name in self._pos_only_names if name in kw]
         if self.is_async:
             return await self.func(*args, **kw)
-        return self.func(*args, **kw)
+        return await asyncio.to_thread(self.func, *args, **kw)
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         return self.func(*args, **kwargs)

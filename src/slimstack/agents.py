@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator, Sequence
 from typing import Any, Callable
@@ -45,6 +46,7 @@ class Agent:
         tools: ToolRegistry | Sequence[Tool | Callable[..., Any]] | None = None,
         system_prompt: str | None = None,
         max_iterations: int = 10,
+        max_tool_concurrency: int | None = None,
     ) -> None:
         self.model = model
         if isinstance(tools, ToolRegistry):
@@ -58,6 +60,9 @@ class Agent:
         if max_iterations < 1:
             raise ValueError("max_iterations must be at least 1.")
         self.max_iterations = max_iterations
+        if max_tool_concurrency is not None and max_tool_concurrency < 1:
+            raise ValueError("max_tool_concurrency must be at least 1.")
+        self.max_tool_concurrency = max_tool_concurrency
 
     def _prepare_history(self, input_or_messages: str | Sequence[Message]) -> list[Message]:
         if isinstance(input_or_messages, str):
@@ -97,6 +102,26 @@ class Agent:
             )
         return tuple(calls)
 
+    async def _execute_tool_calls(
+        self,
+        tool_calls: Sequence[ToolCall],
+    ) -> list[Message]:
+        """Execute tool calls concurrently, preserving input order and optional concurrency cap."""
+        if self.max_tool_concurrency is None:
+            return list(
+                await asyncio.gather(
+                    *(self.tools.aexecute_to_message(tc) for tc in tool_calls)
+                )
+            )
+
+        semaphore = asyncio.Semaphore(self.max_tool_concurrency)
+
+        async def _run_bounded(tc: ToolCall) -> Message:
+            async with semaphore:
+                return await self.tools.aexecute_to_message(tc)
+
+        return list(await asyncio.gather(*(_run_bounded(tc) for tc in tool_calls)))
+
     async def run(
         self,
         input_or_messages: str | Sequence[Message],
@@ -128,10 +153,10 @@ class Agent:
                     max_iterations_reached=False,
                 )
 
-            # Execute all requested tool calls in order
-            for tool_call in last_response.message.tool_calls:
-                tool_msg = await self.tools.aexecute_to_message(tool_call)
-                history.append(tool_msg)
+            # Execute all requested tool calls concurrently, preserving order
+            history.extend(
+                await self._execute_tool_calls(last_response.message.tool_calls)
+            )
 
         # Iteration limit reached without terminal text response
         assert last_response is not None
@@ -189,9 +214,7 @@ class Agent:
             if not tool_calls:
                 return
 
-            for tool_call in tool_calls:
-                tool_msg = await self.tools.aexecute_to_message(tool_call)
-                history.append(tool_msg)
+            history.extend(await self._execute_tool_calls(tool_calls))
 
 
 async def run_agent(
@@ -200,6 +223,7 @@ async def run_agent(
     tools: ToolRegistry | Sequence[Tool | Callable[..., Any]] | None = None,
     system_prompt: str | None = None,
     max_iterations: int = 10,
+    max_tool_concurrency: int | None = None,
     **kwargs: Any,
 ) -> AgentResult:
     """Convenience helper to run an agent loop in a single asynchronous call."""
@@ -208,5 +232,6 @@ async def run_agent(
         tools=tools,
         system_prompt=system_prompt,
         max_iterations=max_iterations,
+        max_tool_concurrency=max_tool_concurrency,
     )
     return await agent.run(input_or_messages, **kwargs)
