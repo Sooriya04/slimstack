@@ -165,3 +165,92 @@ def reduce_context(
         )
 
     return current_messages
+
+
+def validate_memory(memory: Any) -> None:
+    """Validate that a memory object supports async add and retrieval."""
+    if memory is None:
+        return
+    has_add = callable(getattr(memory, "add", None))
+    has_retrieve = any(
+        callable(getattr(memory, attr, None))
+        for attr in ("get_messages", "get", "get_summary")
+    )
+    if not (has_add and has_retrieve):
+        raise TypeError(
+            "memory must implement async add(message) and one of "
+            "get_messages(), get(), or get_summary()."
+        )
+
+
+async def load_memory_messages(memory: Any) -> list[Message]:
+    """Retrieve stored context messages from a supported Memory instance."""
+    if memory is None:
+        return []
+    if hasattr(memory, "get_messages"):
+        return list(await memory.get_messages())
+    if hasattr(memory, "get"):
+        return list(await memory.get())
+    if hasattr(memory, "get_summary"):
+        summary = await memory.get_summary()
+        if summary:
+            return [
+                Message(
+                    role="system",
+                    content=f"Summary of earlier conversation:\n{summary}",
+                )
+            ]
+    return []
+
+
+def merge_memory_history(
+    system_messages: Sequence[Message],
+    memory_messages: Sequence[Message],
+    caller_non_system: Sequence[Message],
+) -> tuple[list[Message], list[Message]]:
+    """Combine leading system messages, memory context, and caller messages.
+
+    Returns ``(full_history, fallback_without_memory_system)`` where
+    ``fallback_without_memory_system`` omits memory-derived system summaries
+    so Phase 4C can drop them if needed to protect pinned system/current-turn context.
+    """
+    mem_system: list[Message] = []
+    mem_other: list[Message] = []
+    existing_sys_contents = {m.content for m in system_messages}
+
+    for msg in memory_messages:
+        if msg.role == "system" and not mem_other:
+            if msg.content not in existing_sys_contents:
+                mem_system.append(msg)
+                existing_sys_contents.add(msg.content)
+        else:
+            mem_other.append(msg)
+
+    # Deduplicate only when caller_non_system starts with a suffix of mem_other
+    # (never content-only deduplication on repeated user turns).
+    overlap = 0
+    max_overlap = min(len(mem_other), len(caller_non_system))
+    for k in range(max_overlap, 0, -1):
+        if list(mem_other[-k:]) == list(caller_non_system[:k]):
+            # Ensure we don't slice inside a tool-call group
+            if caller_non_system[0].role != "tool":
+                overlap = k
+                break
+
+    deduped_mem = list(mem_other[: len(mem_other) - overlap]) if overlap else list(mem_other)
+    full = [*system_messages, *mem_system, *deduped_mem, *caller_non_system]
+    without_mem_sys = [*system_messages, *deduped_mem, *caller_non_system]
+    return full, without_mem_sys
+
+
+async def persist_memory_turn(memory: Any, turn_messages: Sequence[Message]) -> None:
+    """Persist completed non-system turn messages to Memory."""
+    if memory is None or not turn_messages:
+        return
+    stores_structured = hasattr(memory, "get_messages") or hasattr(memory, "get")
+    for msg in turn_messages:
+        if msg.role == "system":
+            continue
+        if not stores_structured and not (msg.role in ("user", "assistant") and msg.content):
+            continue
+        await memory.add(msg)
