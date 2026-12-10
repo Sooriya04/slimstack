@@ -22,6 +22,13 @@ from slimstack.memory import (
 )
 from slimstack.models import Model, ModelError
 from slimstack.retrieval import Retrieval, RetrievedChunk
+from slimstack.tokens import (
+    ContextBudgetExceededError,
+    TokenCounter,
+    estimate_context_tokens,
+    estimate_message_tokens,
+    estimate_tool_schemas_tokens,
+)
 from slimstack.tools import Tool, ToolError, ToolRegistry, ToolResult, tool
 from slimstack.types import Chunk, Document
 from slimstack.vectorstores import (
@@ -40,6 +47,7 @@ __all__ = [
     "AgentResult",
     "Chunk",
     "Chunker",
+    "ContextBudgetExceededError",
     "ConversationBufferMemory",
     "ConversationBufferWindowMemory",
     "ConversationSummaryBufferMemory",
@@ -66,6 +74,7 @@ __all__ = [
     "RetrievedChunk",
     "SearchResult",
     "TextLoader",
+    "TokenCounter",
     "Tool",
     "ToolError",
     "ToolRegistry",
@@ -73,6 +82,9 @@ __all__ = [
     "VectorRecord",
     "VectorStore",
     "VectorStoreError",
+    "estimate_context_tokens",
+    "estimate_message_tokens",
+    "estimate_tool_schemas_tokens",
     "run_agent",
     "tool",
     "__version__",

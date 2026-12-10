@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from slimstack.memory.summary_buffer import _estimate_tokens
+from slimstack.tokens import validate_token_count
 from slimstack.types.messages import Message
 
 
@@ -36,12 +37,7 @@ class ConversationTokenBufferMemory:
         return self._max_token_limit
 
     def _count_tokens(self, message: Message) -> int:
-        count = self._token_counter(message)
-        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
-            raise ValueError(
-                f"token_counter must return a non-negative integer, got {count!r}."
-            )
-        return count
+        return validate_token_count(self._token_counter(message))
 
     async def add(self, message: Message) -> None:
         """Append a Message and evict oldest messages until total tokens <= max_token_limit."""
