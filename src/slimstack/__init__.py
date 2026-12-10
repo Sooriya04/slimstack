@@ -5,6 +5,7 @@ Minimal, zero-dependency inference and agent primitives.
 
 from slimstack.agents import Agent, AgentResult, run_agent
 from slimstack.chunkers import Chunker, MarkdownChunker, RecursiveTextChunker
+from slimstack.context import reduce_context
 from slimstack.embeddings import Embedder, EmbeddingError, OpenAIEmbeddings
 from slimstack.loaders import MarkdownLoader, PDFLoader, TextLoader
 from slimstack.memory import (
@@ -85,6 +86,7 @@ __all__ = [
     "estimate_context_tokens",
     "estimate_message_tokens",
     "estimate_tool_schemas_tokens",
+    "reduce_context",
     "run_agent",
     "tool",
     "__version__",
