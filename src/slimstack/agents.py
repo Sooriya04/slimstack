@@ -10,6 +10,11 @@ from typing import Any, Callable
 from pydantic import BaseModel, ConfigDict
 
 from slimstack.models import Model
+from slimstack.tokens import (
+    ContextBudgetExceededError,
+    TokenCounter,
+    estimate_context_tokens,
+)
 from slimstack.tools.decorators import Tool
 from slimstack.tools.registry import ToolRegistry
 from slimstack.types.engine import ModelResponse, StreamChunk
@@ -47,6 +52,9 @@ class Agent:
         system_prompt: str | None = None,
         max_iterations: int = 10,
         max_tool_concurrency: int | None = None,
+        max_context_tokens: int | None = None,
+        reserve_output_tokens: int = 0,
+        token_counter: TokenCounter | None = None,
     ) -> None:
         self.model = model
         if isinstance(tools, ToolRegistry):
@@ -63,6 +71,58 @@ class Agent:
         if max_tool_concurrency is not None and max_tool_concurrency < 1:
             raise ValueError("max_tool_concurrency must be at least 1.")
         self.max_tool_concurrency = max_tool_concurrency
+
+        if max_context_tokens is not None and (
+            isinstance(max_context_tokens, bool)
+            or not isinstance(max_context_tokens, int)
+            or max_context_tokens <= 0
+        ):
+            raise ValueError("max_context_tokens must be a positive integer or None.")
+        if (
+            isinstance(reserve_output_tokens, bool)
+            or not isinstance(reserve_output_tokens, int)
+            or reserve_output_tokens < 0
+        ):
+            raise ValueError("reserve_output_tokens must be a non-negative integer.")
+        if max_context_tokens is not None and reserve_output_tokens >= max_context_tokens:
+            raise ValueError(
+                "reserve_output_tokens must be less than max_context_tokens so "
+                "available input budget is positive."
+            )
+        if token_counter is not None and not callable(token_counter):
+            raise TypeError("token_counter must be callable or None.")
+
+        self.max_context_tokens = max_context_tokens
+        self.reserve_output_tokens = reserve_output_tokens
+        self.token_counter = token_counter
+
+    @property
+    def available_input_tokens(self) -> int | None:
+        """Maximum estimated input tokens permitted, or None if unbounded."""
+        if self.max_context_tokens is None:
+            return None
+        return self.max_context_tokens - self.reserve_output_tokens
+
+    def _check_context_budget(
+        self,
+        history: Sequence[Message],
+        tool_schemas: Sequence[dict[str, Any]] | None,
+    ) -> None:
+        if self.max_context_tokens is None:
+            return
+        available = self.max_context_tokens - self.reserve_output_tokens
+        estimated = estimate_context_tokens(
+            history,
+            tool_schemas,
+            token_counter=self.token_counter,
+        )
+        if estimated > available:
+            raise ContextBudgetExceededError(
+                estimated_tokens=estimated,
+                available_tokens=available,
+                max_context_tokens=self.max_context_tokens,
+                reserve_output_tokens=self.reserve_output_tokens,
+            )
 
     def _prepare_history(self, input_or_messages: str | Sequence[Message]) -> list[Message]:
         if isinstance(input_or_messages, str):
@@ -136,6 +196,7 @@ class Agent:
         while iteration < self.max_iterations:
             iteration += 1
             tool_schemas = self.tools.get_schemas() if len(self.tools) > 0 else None
+            self._check_context_budget(history, tool_schemas)
 
             last_response = await self.model.agenerate(
                 history,
@@ -179,6 +240,7 @@ class Agent:
         while iteration < self.max_iterations:
             iteration += 1
             tool_schemas = self.tools.get_schemas() if len(self.tools) > 0 else None
+            self._check_context_budget(history, tool_schemas)
 
             text_parts: list[str] = []
             tc_accum: dict[int, dict[str, Any]] = {}
@@ -224,6 +286,9 @@ async def run_agent(
     system_prompt: str | None = None,
     max_iterations: int = 10,
     max_tool_concurrency: int | None = None,
+    max_context_tokens: int | None = None,
+    reserve_output_tokens: int = 0,
+    token_counter: TokenCounter | None = None,
     **kwargs: Any,
 ) -> AgentResult:
     """Convenience helper to run an agent loop in a single asynchronous call."""
@@ -233,5 +298,8 @@ async def run_agent(
         system_prompt=system_prompt,
         max_iterations=max_iterations,
         max_tool_concurrency=max_tool_concurrency,
+        max_context_tokens=max_context_tokens,
+        reserve_output_tokens=reserve_output_tokens,
+        token_counter=token_counter,
     )
     return await agent.run(input_or_messages, **kwargs)
