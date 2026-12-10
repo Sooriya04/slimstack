@@ -240,3 +240,72 @@ def test_stream_chunk_backward_compatibility() -> None:
     assert c.tool_calls is None
     d = ToolCallDelta(index=0, id="1", name="fn", arguments_delta="{}")
     assert d.index == 0
+
+
+@pytest.mark.asyncio
+async def test_astream_empty_history_concurrent_isolation_and_task_cancel() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        user_text = body["messages"][-1]["content"]
+        if body.get("stream"):
+            return _sse_response(
+                [{"choices": [{"delta": {"content": f"reply:{user_text}"}, "finish_reason": "stop"}]}]
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": f"reply:{user_text}"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    async with Model(model="gpt-4o-mini", api_key="test-key", client=client) as model:
+        agent = Agent(model=model)
+
+        with pytest.raises(ValueError, match="empty message history"):
+            async for _ in agent.astream([]):
+                pass
+
+        async def collect(prompt: str) -> str:
+            return "".join([c.delta async for c in agent.astream(prompt)])
+
+        r1, r2 = await asyncio.gather(collect("one"), collect("two"))
+        assert r1 == "reply:one"
+        assert r2 == "reply:two"
+
+        # Consistency with Agent.run()
+        run_res = await agent.run("one")
+        assert run_res.content == r1
+
+    # Task cancellation closes underlying stream
+    closed = False
+
+    class HangStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b'data: {"choices": [{"delta": {"content": "start"}}]}\n\n'
+            await asyncio.sleep(10)
+
+        async def aclose(self) -> None:
+            nonlocal closed
+            closed = True
+
+    hang_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, stream=HangStream()))
+    )
+    async with Model(model="gpt-4o-mini", api_key="test-key", client=hang_client) as hang_model:
+        hang_agent = Agent(model=hang_model)
+        got_first = asyncio.Event()
+
+        async def consume() -> None:
+            async for _ in hang_agent.astream("hang"):
+                got_first.set()
+
+        task = asyncio.create_task(consume())
+        await got_first.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert closed is True
