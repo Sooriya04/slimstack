@@ -9,12 +9,9 @@ from typing import Any, Callable
 
 from pydantic import BaseModel, ConfigDict
 
+from slimstack.context import reduce_context
 from slimstack.models import Model
-from slimstack.tokens import (
-    ContextBudgetExceededError,
-    TokenCounter,
-    estimate_context_tokens,
-)
+from slimstack.tokens import TokenCounter
 from slimstack.tools.decorators import Tool
 from slimstack.tools.registry import ToolRegistry
 from slimstack.types.engine import ModelResponse, StreamChunk
@@ -103,26 +100,20 @@ class Agent:
             return None
         return self.max_context_tokens - self.reserve_output_tokens
 
-    def _check_context_budget(
+    def _prepare_context(
         self,
         history: Sequence[Message],
         tool_schemas: Sequence[dict[str, Any]] | None,
-    ) -> None:
+    ) -> list[Message]:
         if self.max_context_tokens is None:
-            return
-        available = self.max_context_tokens - self.reserve_output_tokens
-        estimated = estimate_context_tokens(
+            return list(history)
+        return reduce_context(
             history,
-            tool_schemas,
+            max_context_tokens=self.max_context_tokens,
+            reserve_output_tokens=self.reserve_output_tokens,
+            tools=tool_schemas,
             token_counter=self.token_counter,
         )
-        if estimated > available:
-            raise ContextBudgetExceededError(
-                estimated_tokens=estimated,
-                available_tokens=available,
-                max_context_tokens=self.max_context_tokens,
-                reserve_output_tokens=self.reserve_output_tokens,
-            )
 
     def _prepare_history(self, input_or_messages: str | Sequence[Message]) -> list[Message]:
         if isinstance(input_or_messages, str):
@@ -196,10 +187,10 @@ class Agent:
         while iteration < self.max_iterations:
             iteration += 1
             tool_schemas = self.tools.get_schemas() if len(self.tools) > 0 else None
-            self._check_context_budget(history, tool_schemas)
+            request_history = self._prepare_context(history, tool_schemas)
 
             last_response = await self.model.agenerate(
-                history,
+                request_history,
                 tools=tool_schemas,
                 **kwargs,
             )
@@ -240,12 +231,12 @@ class Agent:
         while iteration < self.max_iterations:
             iteration += 1
             tool_schemas = self.tools.get_schemas() if len(self.tools) > 0 else None
-            self._check_context_budget(history, tool_schemas)
+            request_history = self._prepare_context(history, tool_schemas)
 
             text_parts: list[str] = []
             tc_accum: dict[int, dict[str, Any]] = {}
 
-            stream = self.model.astream(history, tools=tool_schemas, **kwargs)
+            stream = self.model.astream(request_history, tools=tool_schemas, **kwargs)
             try:
                 async for chunk in stream:
                     if chunk.delta:
