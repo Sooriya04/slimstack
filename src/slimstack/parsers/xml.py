@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-import re
 import xml.etree.ElementTree as ET
 
-from slimstack.parsers.base import OutputParseError, OutputValidationError
-
-_XML_FENCE_RE = re.compile(r"```(?:xml|XML)?\s*\n(.*?)\n?\s*```", re.DOTALL)
+from slimstack.parsers.base import OutputParseError, OutputValidationError, _unwrap_fence
 
 
 class XmlParser:
@@ -29,10 +26,10 @@ class XmlParser:
         try:
             element = ET.fromstring(stripped)
         except ET.ParseError as first_exc:
-            match = _XML_FENCE_RE.search(stripped)
-            if match is not None:
+            fenced = _unwrap_fence(stripped, "xml")
+            if fenced is not None:
                 try:
-                    element = ET.fromstring(match.group(1).strip())
+                    element = ET.fromstring(fenced)
                 except ET.ParseError as fenced_exc:
                     raise OutputParseError(
                         f"Failed to parse XML output: {fenced_exc}",

@@ -4,11 +4,8 @@ from __future__ import annotations
 
 import csv
 import io
-import re
 
-from slimstack.parsers.base import OutputParseError, OutputValidationError
-
-_CSV_FENCE_RE = re.compile(r"```(?:csv|CSV)?\s*\n(.*?)\n?\s*```", re.DOTALL)
+from slimstack.parsers.base import OutputParseError, OutputValidationError, _unwrap_fence
 
 
 class CsvParser:
@@ -28,8 +25,8 @@ class CsvParser:
         if not stripped:
             raise OutputParseError("Cannot parse empty output as CSV.", raw_output=text)
 
-        match = _CSV_FENCE_RE.search(stripped)
-        content = match.group(1).strip() if match is not None else stripped
+        fenced = _unwrap_fence(stripped, "csv")
+        content = fenced if fenced is not None else stripped
         if not content:
             raise OutputParseError("Cannot parse empty output as CSV.", raw_output=text)
 

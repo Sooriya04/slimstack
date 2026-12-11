@@ -66,6 +66,9 @@ def test_json_parser_markdown_fenced_responses() -> None:
     plain_fence = '```\n{"nested": {"x": true}}\n```'
     assert parser.parse(plain_fence) == {"nested": {"x": True}}
 
+    single_line_fence = '```json {"a": 1}```'
+    assert parser.parse(single_line_fence) == {"a": 1}
+
     assert "JSON" in parser.get_format_instructions()
 
 

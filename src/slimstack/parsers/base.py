@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Protocol, TypeVar, runtime_checkable
 
 T_co = TypeVar("T_co", covariant=True)
@@ -41,3 +42,15 @@ class OutputParser(Protocol[T_co]):
     def get_format_instructions(self) -> str:
         """Return model-facing formatting instructions for this parser."""
         ...
+
+
+def _unwrap_fence(text: str, lang: str) -> str | None:
+    """Extract the inner content of the first Markdown fenced code block, if present."""
+    pattern = re.compile(
+        rf"```(?:{re.escape(lang)}|{re.escape(lang.upper())})?(?:\s*\n|\s+)(.*?)\s*```",
+        re.DOTALL,
+    )
+    match = pattern.search(text)
+    if match is None:
+        return None
+    return match.group(1).strip()

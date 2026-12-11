@@ -98,6 +98,10 @@ def test_xml_parser() -> None:
     assert elem.tag == "report"
     assert elem.find("item").text == "ok"  # type: ignore[union-attr]
 
+    single_line = parser.parse('```xml <report><item id="2">inline</item></report>```')
+    assert single_line.tag == "report"
+    assert single_line.find("item").text == "inline"  # type: ignore[union-attr]
+
     with pytest.raises(OutputValidationError, match="Expected XML root tag"):
         parser.parse("<other><item /></other>")
 
@@ -115,6 +119,9 @@ def test_csv_parser() -> None:
         {"name": "Alice", "role": "admin"},
         {"name": "Bob", "role": "user"},
     ]
+
+    single_line_rows = parser.parse("```csv name,role\nAlice,admin```")
+    assert single_line_rows == [{"name": "Alice", "role": "admin"}]
 
     no_header = CsvParser(has_header=False, delimiter=";")
     assert no_header.parse("a;b\n1;2") == [["a", "b"], ["1", "2"]]

@@ -3,27 +3,13 @@
 from __future__ import annotations
 
 import json
-import re
 from typing import Any
 
-from slimstack.parsers.base import OutputParseError
-
-_FENCED_BLOCK_RE = re.compile(
-    r"```(?:json|JSON)?\s*\n(.*?)\n?\s*```",
-    re.DOTALL,
-)
+from slimstack.parsers.base import OutputParseError, _unwrap_fence
 
 
 def _reject_nonstandard_json_constant(token: str) -> Any:
     raise ValueError(f"Invalid JSON constant: {token!r}")
-
-
-def _extract_fenced_content(text: str) -> str | None:
-    """Return the content of the first Markdown fenced block, if present."""
-    match = _FENCED_BLOCK_RE.search(text)
-    if match is None:
-        return None
-    return match.group(1).strip()
 
 
 class JsonParser:
@@ -46,7 +32,7 @@ class JsonParser:
         try:
             return json.loads(stripped, parse_constant=_reject_nonstandard_json_constant)
         except (json.JSONDecodeError, ValueError) as first_exc:
-            fenced = _extract_fenced_content(stripped)
+            fenced = _unwrap_fence(stripped, "json")
             if fenced:
                 try:
                     return json.loads(
