@@ -11,7 +11,7 @@ from typing import Any, AsyncIterator
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from slimstack._http import _AsyncHTTPClientMixin
+from slimstack._http import _AsyncHTTPClientMixin, _validate_timeout
 from slimstack._retry import _compute_retry_delay
 from slimstack.types.engine import ModelResponse, StreamChunk, ToolCallDelta, Usage
 from slimstack.types.messages import Message, ToolCall
@@ -36,6 +36,10 @@ class ModelError(Exception):
     def __init__(self, message: str, status_code: int | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
+
+
+class ModelTimeoutError(ModelError, TimeoutError):
+    """Exception raised when a model request exceeds its configured timeout."""
 
 
 class RetryPolicy(BaseModel):
@@ -113,6 +117,7 @@ class Model(_AsyncHTTPClientMixin):
         client: httpx.AsyncClient | None = None,
         timeout: float | httpx.Timeout | None = 60.0,
         retry_policy: RetryPolicy | None = None,
+        request_timeout: float | None = None,
         *,
         model: str | None = None,
     ) -> None:
@@ -126,6 +131,7 @@ class Model(_AsyncHTTPClientMixin):
         self.api_key = api_key if api_key is not None else os.environ.get("OPENAI_API_KEY")
         self.timeout = timeout
         self.retry_policy = retry_policy
+        self.request_timeout = _validate_timeout(request_timeout, "request_timeout")
         self._is_external_client = client is not None
         self._client = client or httpx.AsyncClient(timeout=timeout)
 
@@ -238,6 +244,24 @@ class Model(_AsyncHTTPClientMixin):
         if tools:
             payload["tools"] = tools
 
+        if self.request_timeout is None:
+            return await self._agenerate_with_retry(url, headers, payload)
+        try:
+            return await asyncio.wait_for(
+                self._agenerate_with_retry(url, headers, payload),
+                timeout=self.request_timeout,
+            )
+        except asyncio.TimeoutError:
+            raise ModelTimeoutError(
+                f"Model request to {self.base_url} timed out after {self.request_timeout}s."
+            ) from None
+
+    async def _agenerate_with_retry(
+        self,
+        url: str,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+    ) -> ModelResponse:
         policy = self.retry_policy
         max_attempts = policy.max_attempts if policy is not None else 1
 
@@ -300,6 +324,42 @@ class Model(_AsyncHTTPClientMixin):
         if tools:
             payload["tools"] = tools
 
+        inner = self._astream_with_retry(url, headers, payload)
+        if self.request_timeout is None:
+            try:
+                async for chunk in inner:
+                    yield chunk
+            finally:
+                await inner.aclose()
+            return
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.request_timeout
+        try:
+            while True:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise ModelTimeoutError(
+                        f"Model stream from {self.base_url} timed out after {self.request_timeout}s."
+                    )
+                try:
+                    chunk = await asyncio.wait_for(inner.__anext__(), timeout=remaining)
+                except StopAsyncIteration:
+                    break
+                except asyncio.TimeoutError:
+                    raise ModelTimeoutError(
+                        f"Model stream from {self.base_url} timed out after {self.request_timeout}s."
+                    ) from None
+                yield chunk
+        finally:
+            await inner.aclose()
+
+    async def _astream_with_retry(
+        self,
+        url: str,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+    ) -> AsyncIterator[StreamChunk]:
         policy = self.retry_policy
         max_attempts = policy.max_attempts if policy is not None else 1
         emitted_any = False

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import httpx
@@ -40,3 +41,17 @@ class _AsyncHTTPClientMixin:
         if self.api_key and len(self.api_key.strip()) > 3 and self.api_key in text:
             return text.replace(self.api_key, "[REDACTED]")
         return text
+
+
+def _validate_timeout(value: float | None, name: str) -> float | None:
+    """Validate an optional positive finite timeout in seconds."""
+    if value is None:
+        return None
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value <= 0
+    ):
+        raise ValueError(f"{name} must be a positive finite number or None.")
+    return float(value)

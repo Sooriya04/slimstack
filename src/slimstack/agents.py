@@ -9,6 +9,7 @@ from typing import Any, Callable
 
 from pydantic import BaseModel, ConfigDict
 
+from slimstack._http import _validate_timeout
 from slimstack.context import (
     load_memory_messages,
     merge_memory_history,
@@ -16,12 +17,16 @@ from slimstack.context import (
     reduce_context,
     validate_memory,
 )
-from slimstack.models import Model
+from slimstack.models import Model, ModelTimeoutError
 from slimstack.tokens import ContextBudgetExceededError, TokenCounter
 from slimstack.tools.decorators import Tool
 from slimstack.tools.registry import ToolRegistry
 from slimstack.types.engine import ModelResponse, StreamChunk
 from slimstack.types.messages import Message, ToolCall
+
+
+class AgentTimeoutError(TimeoutError):
+    """Exception raised when an Agent run exceeds its configured run_timeout."""
 
 
 class AgentResult(BaseModel):
@@ -59,6 +64,9 @@ class Agent:
         reserve_output_tokens: int = 0,
         token_counter: TokenCounter | None = None,
         memory: Any | None = None,
+        model_timeout: float | None = None,
+        tool_timeout: float | None = None,
+        run_timeout: float | None = None,
     ) -> None:
         self.model = model
         if isinstance(tools, ToolRegistry):
@@ -101,6 +109,9 @@ class Agent:
         self.reserve_output_tokens = reserve_output_tokens
         self.token_counter = token_counter
         self.memory = memory
+        self.model_timeout = _validate_timeout(model_timeout, "model_timeout")
+        self.tool_timeout = _validate_timeout(tool_timeout, "tool_timeout")
+        self.run_timeout = _validate_timeout(run_timeout, "run_timeout")
 
     @property
     def available_input_tokens(self) -> int | None:
@@ -203,7 +214,10 @@ class Agent:
         if self.max_tool_concurrency is None:
             return list(
                 await asyncio.gather(
-                    *(self.tools.aexecute_to_message(tc) for tc in tool_calls)
+                    *(
+                        self.tools.aexecute_to_message(tc, timeout=self.tool_timeout)
+                        for tc in tool_calls
+                    )
                 )
             )
 
@@ -211,7 +225,7 @@ class Agent:
 
         async def _run_bounded(tc: ToolCall) -> Message:
             async with semaphore:
-                return await self.tools.aexecute_to_message(tc)
+                return await self.tools.aexecute_to_message(tc, timeout=self.tool_timeout)
 
         return list(await asyncio.gather(*(_run_bounded(tc) for tc in tool_calls)))
 
@@ -221,6 +235,23 @@ class Agent:
         **kwargs: Any,
     ) -> AgentResult:
         """Run the agent loop until the model returns text or max_iterations is reached."""
+        if self.run_timeout is None:
+            return await self._run_loop(input_or_messages, **kwargs)
+        try:
+            return await asyncio.wait_for(
+                self._run_loop(input_or_messages, **kwargs),
+                timeout=self.run_timeout,
+            )
+        except asyncio.TimeoutError:
+            raise AgentTimeoutError(
+                f"Agent execution timed out after {self.run_timeout}s."
+            ) from None
+
+    async def _run_loop(
+        self,
+        input_or_messages: str | Sequence[Message],
+        **kwargs: Any,
+    ) -> AgentResult:
         history, fallback_base, turn_messages = await self._init_run_history(input_or_messages)
         fallback_added: list[Message] = []
 
@@ -236,11 +267,20 @@ class Agent:
                 fallback_history=[*fallback_base, *fallback_added],
             )
 
-            last_response = await self.model.agenerate(
+            coro = self.model.agenerate(
                 request_history,
                 tools=tool_schemas,
                 **kwargs,
             )
+            if self.model_timeout is not None:
+                try:
+                    last_response = await asyncio.wait_for(coro, timeout=self.model_timeout)
+                except asyncio.TimeoutError:
+                    raise ModelTimeoutError(
+                        f"Agent model call timed out after {self.model_timeout}s."
+                    ) from None
+            else:
+                last_response = await coro
             history.append(last_response.message)
             turn_messages.append(last_response.message)
             fallback_added.append(last_response.message)
@@ -277,6 +317,9 @@ class Agent:
         **kwargs: Any,
     ) -> AsyncIterator[StreamChunk]:
         """Stream model chunks across tool-calling turns until completion or max_iterations."""
+        loop = asyncio.get_running_loop()
+        run_deadline = loop.time() + self.run_timeout if self.run_timeout is not None else None
+
         history, fallback_base, turn_messages = await self._init_run_history(input_or_messages)
         fallback_added: list[Message] = []
         iteration = 0
@@ -293,9 +336,56 @@ class Agent:
             text_parts: list[str] = []
             tc_accum: dict[int, dict[str, Any]] = {}
 
+            model_deadline = (
+                loop.time() + self.model_timeout if self.model_timeout is not None else None
+            )
             stream = self.model.astream(request_history, tools=tool_schemas, **kwargs)
             try:
-                async for chunk in stream:
+                while True:
+                    run_rem = run_deadline - loop.time() if run_deadline is not None else None
+                    if run_rem is not None and run_rem <= 0:
+                        raise AgentTimeoutError(
+                            f"Agent execution timed out after {self.run_timeout}s."
+                        )
+                    model_rem = (
+                        model_deadline - loop.time() if model_deadline is not None else None
+                    )
+                    if model_rem is not None and model_rem <= 0:
+                        raise ModelTimeoutError(
+                            f"Agent model stream timed out after {self.model_timeout}s."
+                        )
+
+                    if run_rem is not None and model_rem is not None:
+                        step_timeout: float | None = min(run_rem, model_rem)
+                        run_won = run_rem <= model_rem
+                    elif run_rem is not None:
+                        step_timeout = run_rem
+                        run_won = True
+                    elif model_rem is not None:
+                        step_timeout = model_rem
+                        run_won = False
+                    else:
+                        step_timeout = None
+                        run_won = False
+
+                    try:
+                        if step_timeout is not None:
+                            chunk = await asyncio.wait_for(
+                                stream.__anext__(), timeout=step_timeout
+                            )
+                        else:
+                            chunk = await stream.__anext__()
+                    except StopAsyncIteration:
+                        break
+                    except asyncio.TimeoutError:
+                        if run_won:
+                            raise AgentTimeoutError(
+                                f"Agent execution timed out after {self.run_timeout}s."
+                            ) from None
+                        raise ModelTimeoutError(
+                            f"Agent model stream timed out after {self.model_timeout}s."
+                        ) from None
+
                     if chunk.delta:
                         text_parts.append(chunk.delta)
                     if chunk.tool_calls:
@@ -326,7 +416,22 @@ class Agent:
                 await persist_memory_turn(self.memory, turn_messages)
                 return
 
-            tool_msgs = await self._execute_tool_calls(tool_calls)
+            if run_deadline is not None:
+                run_rem = run_deadline - loop.time()
+                if run_rem <= 0:
+                    raise AgentTimeoutError(
+                        f"Agent execution timed out after {self.run_timeout}s."
+                    )
+                try:
+                    tool_msgs = await asyncio.wait_for(
+                        self._execute_tool_calls(tool_calls), timeout=run_rem
+                    )
+                except asyncio.TimeoutError:
+                    raise AgentTimeoutError(
+                        f"Agent execution timed out after {self.run_timeout}s."
+                    ) from None
+            else:
+                tool_msgs = await self._execute_tool_calls(tool_calls)
             history.extend(tool_msgs)
             turn_messages.extend(tool_msgs)
             fallback_added.extend(tool_msgs)
@@ -345,6 +450,9 @@ async def run_agent(
     reserve_output_tokens: int = 0,
     token_counter: TokenCounter | None = None,
     memory: Any | None = None,
+    model_timeout: float | None = None,
+    tool_timeout: float | None = None,
+    run_timeout: float | None = None,
     **kwargs: Any,
 ) -> AgentResult:
     """Convenience helper to run an agent loop in a single asynchronous call."""
@@ -358,5 +466,8 @@ async def run_agent(
         reserve_output_tokens=reserve_output_tokens,
         token_counter=token_counter,
         memory=memory,
+        model_timeout=model_timeout,
+        tool_timeout=tool_timeout,
+        run_timeout=run_timeout,
     )
     return await agent.run(input_or_messages, **kwargs)

@@ -3,7 +3,7 @@ slimstack: The unbloated AI stack.
 Minimal, zero-dependency inference and agent primitives.
 """
 
-from slimstack.agents import Agent, AgentResult, run_agent
+from slimstack.agents import Agent, AgentResult, AgentTimeoutError, run_agent
 from slimstack.chunkers import Chunker, MarkdownChunker, RecursiveTextChunker
 from slimstack.context import reduce_context
 from slimstack.embeddings import Embedder, EmbeddingError, OpenAIEmbeddings
@@ -21,7 +21,7 @@ from slimstack.memory import (
     MemoryEntry,
     Relation,
 )
-from slimstack.models import Model, ModelError, RetryPolicy
+from slimstack.models import Model, ModelError, ModelTimeoutError, RetryPolicy
 from slimstack.retrieval import Retrieval, RetrievedChunk
 from slimstack.tokens import (
     ContextBudgetExceededError,
@@ -46,6 +46,7 @@ __author__ = "Sooriya"
 __all__ = [
     "Agent",
     "AgentResult",
+    "AgentTimeoutError",
     "Chunk",
     "Chunker",
     "ContextBudgetExceededError",
@@ -67,6 +68,7 @@ __all__ = [
     "MemoryEntry",
     "Model",
     "ModelError",
+    "ModelTimeoutError",
     "OpenAIEmbeddings",
     "PDFLoader",
     "RecursiveTextChunker",

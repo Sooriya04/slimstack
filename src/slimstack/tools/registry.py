@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Sequence
 from typing import Any, Callable
 
 from pydantic import BaseModel, ConfigDict
 
+from slimstack._http import _validate_timeout
 from slimstack.tools.decorators import Tool, ToolError, tool
 from slimstack.types.messages import Message, ToolCall
 
@@ -179,14 +181,32 @@ class ToolRegistry:
                 error=str(exc),
             )
 
-    async def aexecute(self, tool_call: ToolCall) -> ToolResult:
+    async def aexecute(
+        self,
+        tool_call: ToolCall,
+        *,
+        timeout: float | None = None,
+    ) -> ToolResult:
         """Execute a ToolCall asynchronously (supports both sync and async tools)."""
+        validated_timeout = _validate_timeout(timeout, "timeout")
         prepared = self._prepare_call(tool_call, allow_async=True)
         if isinstance(prepared, ToolResult):
             return prepared
         t, validated_kwargs = prepared
         try:
-            return self._success_result(tool_call, await t.acall_with_kwargs(validated_kwargs))
+            coro = t.acall_with_kwargs(validated_kwargs)
+            output = (
+                await asyncio.wait_for(coro, timeout=validated_timeout)
+                if validated_timeout is not None
+                else await coro
+            )
+            return self._success_result(tool_call, output)
+        except asyncio.TimeoutError:
+            return self._error_result(
+                tool_call,
+                f"Error: Tool '{tool_call.name}' timed out after {validated_timeout}s.",
+                error=f"Timed out after {validated_timeout}s",
+            )
         except Exception as exc:
             return self._error_result(
                 tool_call,
@@ -198,7 +218,12 @@ class ToolRegistry:
         """Execute a ToolCall synchronously and directly return a SlimStack Message."""
         return self.execute(tool_call).to_message()
 
-    async def aexecute_to_message(self, tool_call: ToolCall) -> Message:
+    async def aexecute_to_message(
+        self,
+        tool_call: ToolCall,
+        *,
+        timeout: float | None = None,
+    ) -> Message:
         """Execute a ToolCall asynchronously and directly return a SlimStack Message."""
-        result = await self.aexecute(tool_call)
+        result = await self.aexecute(tool_call, timeout=timeout)
         return result.to_message()
