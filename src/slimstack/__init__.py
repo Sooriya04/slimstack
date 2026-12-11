@@ -14,6 +14,14 @@ from slimstack.agents import (
     run_agent,
 )
 from slimstack.context import MemoryOperationError
+from slimstack.events import (
+    AgentEndEvent,
+    AgentStartEvent,
+    IterationEvent,
+    LifecycleEvent,
+    ModelEndEvent,
+    ModelStartEvent,
+)
 from slimstack.chunkers import Chunker, MarkdownChunker, RecursiveTextChunker
 from slimstack.context import reduce_context
 from slimstack.embeddings import Embedder, EmbeddingError, OpenAIEmbeddings
@@ -55,7 +63,9 @@ __author__ = "Sooriya"
 
 __all__ = [
     "Agent",
+    "AgentEndEvent",
     "AgentResult",
+    "AgentStartEvent",
     "AgentTerminationError",
     "AgentTimeoutError",
     "Chunk",
@@ -72,7 +82,9 @@ __all__ = [
     "Entity",
     "EntityMemory",
     "InMemoryVectorStore",
+    "IterationEvent",
     "KnowledgeGraphMemory",
+    "LifecycleEvent",
     "LongTermMemory",
     "MarkdownChunker",
     "MarkdownLoader",
@@ -81,7 +93,9 @@ __all__ = [
     "MemoryEntry",
     "MemoryOperationError",
     "Model",
+    "ModelEndEvent",
     "ModelError",
+    "ModelStartEvent",
     "ModelTimeoutError",
     "OpenAIEmbeddings",
     "PDFLoader",

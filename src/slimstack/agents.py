@@ -19,6 +19,14 @@ from slimstack.context import (
     reduce_context,
     validate_memory,
 )
+from slimstack.events import (
+    AgentEndEvent,
+    AgentStartEvent,
+    IterationEvent,
+    ModelEndEvent,
+    ModelStartEvent,
+    _emit_event,
+)
 from slimstack.models import Model, ModelTimeoutError
 from slimstack.tokens import ContextBudgetExceededError, TokenCounter
 from slimstack.tools.decorators import Tool
@@ -346,75 +354,99 @@ class Agent:
         input_or_messages: str | Sequence[Message],
         **kwargs: Any,
     ) -> AgentResult:
-        history, fallback_base, turn_messages = await self._init_run_history(input_or_messages)
-        fallback_added: list[Message] = []
-
+        _emit_event(
+            AgentStartEvent(model=self.model.model_name, max_iterations=self.max_iterations)
+        )
         iteration = 0
-        tool_executions = 0
-        last_response: ModelResponse | None = None
-
-        while iteration < self.max_iterations:
-            iteration += 1
-            tool_schemas = self.tools.get_schemas() if len(self.tools) > 0 else None
-            request_history = self._prepare_context(
-                history,
-                tool_schemas,
-                fallback_history=[*fallback_base, *fallback_added],
+        try:
+            history, fallback_base, turn_messages = await self._init_run_history(
+                input_or_messages
             )
+            fallback_added: list[Message] = []
 
-            coro = self.model.agenerate(
-                request_history,
-                tools=tool_schemas,
-                **kwargs,
-            )
-            if self.model_timeout is not None:
-                try:
-                    last_response = await asyncio.wait_for(coro, timeout=self.model_timeout)
-                except asyncio.TimeoutError:
-                    raise ModelTimeoutError(
-                        f"Agent model call timed out after {self.model_timeout}s."
-                    ) from None
-            else:
-                last_response = await coro
-            history.append(last_response.message)
-            turn_messages.append(last_response.message)
-            fallback_added.append(last_response.message)
+            tool_executions = 0
+            last_response: ModelResponse | None = None
 
-            # If model returned no tool calls, generation is complete
-            if not last_response.message.tool_calls:
-                await persist_memory_turn(self.memory, turn_messages)
-                return AgentResult(
-                    response=last_response,
-                    messages=tuple(history),
-                    iterations=iteration,
-                    max_iterations_reached=False,
-                    termination_reason="completed",
-                    tool_executions=tool_executions,
+            while iteration < self.max_iterations:
+                iteration += 1
+                _emit_event(IterationEvent(iteration=iteration))
+                tool_schemas = self.tools.get_schemas() if len(self.tools) > 0 else None
+                request_history = self._prepare_context(
+                    history,
+                    tool_schemas,
+                    fallback_history=[*fallback_base, *fallback_added],
                 )
 
-            self._check_tool_execution_budget(
-                tool_executions, last_response.message.tool_calls
-            )
-            # Execute all requested tool calls concurrently, preserving order
-            tool_msgs = await self._execute_tool_calls(last_response.message.tool_calls)
-            tool_executions += len(tool_msgs)
-            history.extend(tool_msgs)
-            turn_messages.extend(tool_msgs)
-            fallback_added.extend(tool_msgs)
+                _emit_event(
+                    ModelStartEvent(
+                        model=self.model.model_name,
+                        iteration=iteration,
+                        message_count=len(request_history),
+                        stream=False,
+                    )
+                )
+                coro = self.model.agenerate(
+                    request_history,
+                    tools=tool_schemas,
+                    **kwargs,
+                )
+                if self.model_timeout is not None:
+                    try:
+                        last_response = await asyncio.wait_for(coro, timeout=self.model_timeout)
+                    except asyncio.TimeoutError:
+                        raise ModelTimeoutError(
+                            f"Agent model call timed out after {self.model_timeout}s."
+                        ) from None
+                else:
+                    last_response = await coro
+                _emit_event(
+                    ModelEndEvent(
+                        model=self.model.model_name,
+                        iteration=iteration,
+                        stream=False,
+                    )
+                )
+                history.append(last_response.message)
+                turn_messages.append(last_response.message)
+                fallback_added.append(last_response.message)
 
-        # Iteration limit reached without terminal text response
-        assert last_response is not None
-        if self.raise_on_max_iterations:
-            raise MaxIterationsError(self.max_iterations)
-        await persist_memory_turn(self.memory, turn_messages)
-        return AgentResult(
-            response=last_response,
-            messages=tuple(history),
-            iterations=iteration,
-            max_iterations_reached=True,
-            termination_reason="max_iterations",
-            tool_executions=tool_executions,
-        )
+                # If model returned no tool calls, generation is complete
+                if not last_response.message.tool_calls:
+                    await persist_memory_turn(self.memory, turn_messages)
+                    return AgentResult(
+                        response=last_response,
+                        messages=tuple(history),
+                        iterations=iteration,
+                        max_iterations_reached=False,
+                        termination_reason="completed",
+                        tool_executions=tool_executions,
+                    )
+
+                self._check_tool_execution_budget(
+                    tool_executions, last_response.message.tool_calls
+                )
+                # Execute all requested tool calls concurrently, preserving order
+                tool_msgs = await self._execute_tool_calls(last_response.message.tool_calls)
+                tool_executions += len(tool_msgs)
+                history.extend(tool_msgs)
+                turn_messages.extend(tool_msgs)
+                fallback_added.extend(tool_msgs)
+
+            # Iteration limit reached without terminal text response
+            assert last_response is not None
+            if self.raise_on_max_iterations:
+                raise MaxIterationsError(self.max_iterations)
+            await persist_memory_turn(self.memory, turn_messages)
+            return AgentResult(
+                response=last_response,
+                messages=tuple(history),
+                iterations=iteration,
+                max_iterations_reached=True,
+                termination_reason="max_iterations",
+                tool_executions=tool_executions,
+            )
+        finally:
+            _emit_event(AgentEndEvent(iterations=iteration))
 
     def _deadline_timeout_message(self) -> str:
         if self.run_timeout is not None and self.deadline is None:
@@ -447,119 +479,141 @@ class Agent:
         loop = asyncio.get_running_loop()
         run_deadline = self._resolve_run_deadline()
 
-        history, fallback_base, turn_messages = await self._await_with_run_deadline(
-            self._init_run_history(input_or_messages), run_deadline
+        _emit_event(
+            AgentStartEvent(model=self.model.model_name, max_iterations=self.max_iterations)
         )
-        fallback_added: list[Message] = []
         iteration = 0
-        tool_executions = 0
-
-        while iteration < self.max_iterations:
-            iteration += 1
-            tool_schemas = self.tools.get_schemas() if len(self.tools) > 0 else None
-            request_history = self._prepare_context(
-                history,
-                tool_schemas,
-                fallback_history=[*fallback_base, *fallback_added],
+        try:
+            history, fallback_base, turn_messages = await self._await_with_run_deadline(
+                self._init_run_history(input_or_messages), run_deadline
             )
+            fallback_added: list[Message] = []
+            tool_executions = 0
 
-            text_parts: list[str] = []
-            tc_accum: dict[int, dict[str, Any]] = {}
-
-            model_deadline = (
-                loop.time() + self.model_timeout if self.model_timeout is not None else None
-            )
-            stream = self.model.astream(request_history, tools=tool_schemas, **kwargs)
-            try:
-                while True:
-                    run_rem = run_deadline - loop.time() if run_deadline is not None else None
-                    if run_rem is not None and run_rem <= 0:
-                        raise AgentTimeoutError(self._deadline_timeout_message())
-                    model_rem = (
-                        model_deadline - loop.time() if model_deadline is not None else None
-                    )
-                    if model_rem is not None and model_rem <= 0:
-                        raise ModelTimeoutError(
-                            f"Agent model stream timed out after {self.model_timeout}s."
-                        )
-
-                    if run_rem is not None and model_rem is not None:
-                        step_timeout: float | None = min(run_rem, model_rem)
-                        run_won = run_rem <= model_rem
-                    elif run_rem is not None:
-                        step_timeout = run_rem
-                        run_won = True
-                    elif model_rem is not None:
-                        step_timeout = model_rem
-                        run_won = False
-                    else:
-                        step_timeout = None
-                        run_won = False
-
-                    try:
-                        if step_timeout is not None:
-                            chunk = await asyncio.wait_for(
-                                stream.__anext__(), timeout=step_timeout
-                            )
-                        else:
-                            chunk = await stream.__anext__()
-                    except StopAsyncIteration:
-                        break
-                    except asyncio.TimeoutError:
-                        if run_won:
-                            raise AgentTimeoutError(
-                                self._deadline_timeout_message()
-                            ) from None
-                        raise ModelTimeoutError(
-                            f"Agent model stream timed out after {self.model_timeout}s."
-                        ) from None
-
-                    if chunk.delta:
-                        text_parts.append(chunk.delta)
-                    if chunk.tool_calls:
-                        for tc_delta in chunk.tool_calls:
-                            entry = tc_accum.setdefault(
-                                tc_delta.index, {"id": "", "name": "", "args": []}
-                            )
-                            if tc_delta.id:
-                                entry["id"] += tc_delta.id
-                            if tc_delta.name:
-                                entry["name"] += tc_delta.name
-                            if tc_delta.arguments_delta:
-                                entry["args"].append(tc_delta.arguments_delta)
-                    yield chunk
-            finally:
-                await stream.aclose()
-
-            tool_calls = self._reconstruct_tool_calls(tc_accum)
-            assistant_msg = Message(
-                role="assistant",
-                content="".join(text_parts) or None,
-                tool_calls=tool_calls,
-            )
-            history.append(assistant_msg)
-            turn_messages.append(assistant_msg)
-            fallback_added.append(assistant_msg)
-            if not tool_calls:
-                await self._await_with_run_deadline(
-                    persist_memory_turn(self.memory, turn_messages), run_deadline
+            while iteration < self.max_iterations:
+                iteration += 1
+                _emit_event(IterationEvent(iteration=iteration))
+                tool_schemas = self.tools.get_schemas() if len(self.tools) > 0 else None
+                request_history = self._prepare_context(
+                    history,
+                    tool_schemas,
+                    fallback_history=[*fallback_base, *fallback_added],
                 )
-                return
 
-            self._check_tool_execution_budget(tool_executions, tool_calls)
-            tool_msgs = await self._await_with_run_deadline(
-                self._execute_tool_calls(tool_calls), run_deadline
+                text_parts: list[str] = []
+                tc_accum: dict[int, dict[str, Any]] = {}
+
+                model_deadline = (
+                    loop.time() + self.model_timeout if self.model_timeout is not None else None
+                )
+                _emit_event(
+                    ModelStartEvent(
+                        model=self.model.model_name,
+                        iteration=iteration,
+                        message_count=len(request_history),
+                        stream=True,
+                    )
+                )
+                stream = self.model.astream(request_history, tools=tool_schemas, **kwargs)
+                try:
+                    while True:
+                        run_rem = run_deadline - loop.time() if run_deadline is not None else None
+                        if run_rem is not None and run_rem <= 0:
+                            raise AgentTimeoutError(self._deadline_timeout_message())
+                        model_rem = (
+                            model_deadline - loop.time() if model_deadline is not None else None
+                        )
+                        if model_rem is not None and model_rem <= 0:
+                            raise ModelTimeoutError(
+                                f"Agent model stream timed out after {self.model_timeout}s."
+                            )
+
+                        if run_rem is not None and model_rem is not None:
+                            step_timeout: float | None = min(run_rem, model_rem)
+                            run_won = run_rem <= model_rem
+                        elif run_rem is not None:
+                            step_timeout = run_rem
+                            run_won = True
+                        elif model_rem is not None:
+                            step_timeout = model_rem
+                            run_won = False
+                        else:
+                            step_timeout = None
+                            run_won = False
+
+                        try:
+                            if step_timeout is not None:
+                                chunk = await asyncio.wait_for(
+                                    stream.__anext__(), timeout=step_timeout
+                                )
+                            else:
+                                chunk = await stream.__anext__()
+                        except StopAsyncIteration:
+                            break
+                        except asyncio.TimeoutError:
+                            if run_won:
+                                raise AgentTimeoutError(
+                                    self._deadline_timeout_message()
+                                ) from None
+                            raise ModelTimeoutError(
+                                f"Agent model stream timed out after {self.model_timeout}s."
+                            ) from None
+
+                        if chunk.delta:
+                            text_parts.append(chunk.delta)
+                        if chunk.tool_calls:
+                            for tc_delta in chunk.tool_calls:
+                                entry = tc_accum.setdefault(
+                                    tc_delta.index, {"id": "", "name": "", "args": []}
+                                )
+                                if tc_delta.id:
+                                    entry["id"] += tc_delta.id
+                                if tc_delta.name:
+                                    entry["name"] += tc_delta.name
+                                if tc_delta.arguments_delta:
+                                    entry["args"].append(tc_delta.arguments_delta)
+                        yield chunk
+                finally:
+                    await stream.aclose()
+                _emit_event(
+                    ModelEndEvent(
+                        model=self.model.model_name,
+                        iteration=iteration,
+                        stream=True,
+                    )
+                )
+
+                tool_calls = self._reconstruct_tool_calls(tc_accum)
+                assistant_msg = Message(
+                    role="assistant",
+                    content="".join(text_parts) or None,
+                    tool_calls=tool_calls,
+                )
+                history.append(assistant_msg)
+                turn_messages.append(assistant_msg)
+                fallback_added.append(assistant_msg)
+                if not tool_calls:
+                    await self._await_with_run_deadline(
+                        persist_memory_turn(self.memory, turn_messages), run_deadline
+                    )
+                    return
+
+                self._check_tool_execution_budget(tool_executions, tool_calls)
+                tool_msgs = await self._await_with_run_deadline(
+                    self._execute_tool_calls(tool_calls), run_deadline
+                )
+                tool_executions += len(tool_msgs)
+                history.extend(tool_msgs)
+                turn_messages.extend(tool_msgs)
+                fallback_added.extend(tool_msgs)
+
+            if self.raise_on_max_iterations:
+                raise MaxIterationsError(self.max_iterations)
+            await self._await_with_run_deadline(
+                persist_memory_turn(self.memory, turn_messages), run_deadline
             )
-            tool_executions += len(tool_msgs)
-            history.extend(tool_msgs)
-            turn_messages.extend(tool_msgs)
-            fallback_added.extend(tool_msgs)
-
-        if self.raise_on_max_iterations:
-            raise MaxIterationsError(self.max_iterations)
-        await self._await_with_run_deadline(
-            persist_memory_turn(self.memory, turn_messages), run_deadline
-        )
+        finally:
+            _emit_event(AgentEndEvent(iterations=iteration))
 
 
 async def run_agent(
