@@ -23,9 +23,15 @@ from slimstack.parsers import (
 )
 
 
+class _Address(BaseModel):
+    city: str
+    zip_code: str
+
+
 class _Report(BaseModel):
     title: str
     score: int = Field(ge=0, le=100)
+    address: _Address | None = None
 
 
 class _Color(Enum):
@@ -53,6 +59,8 @@ def test_pydantic_parser() -> None:
     parser = PydanticParser(_Report)
     assert parser.parse('{"title": "Q1", "score": 95}') == _Report(title="Q1", score=95)
     assert parser.parse('```json\n{"title": "Q2", "score": 80}\n```') == _Report(title="Q2", score=80)
+    nested = parser.parse('{"title": "Q3", "score": 90, "address": {"city": "NYC", "zip_code": "10001"}}')
+    assert nested.address == _Address(city="NYC", zip_code="10001")
     assert "title" in parser.get_format_instructions()
 
     with pytest.raises(OutputParseError):
