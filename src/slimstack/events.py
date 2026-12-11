@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import asyncio
+import inspect
+import logging
+from collections.abc import Callable, Sequence
 from contextvars import ContextVar
-from typing import Any, Literal, Union
+from typing import Any, Literal, Protocol, Union, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -123,10 +126,47 @@ LifecycleEvent = Union[
     ToolErrorEvent,
 ]
 
+_logger = logging.getLogger("slimstack.events")
+
+
+@runtime_checkable
+class CallbackHandler(Protocol):
+    """Minimal callback protocol for observing SlimStack lifecycle events."""
+
+    def on_event(self, event: LifecycleEvent) -> Any:
+        """Handle a lifecycle event synchronously or asynchronously."""
+
+
+CallbackLike = Union[CallbackHandler, Callable[[LifecycleEvent], Any]]
+
 _event_handler: ContextVar[Callable[[LifecycleEvent], None] | None] = ContextVar(
     "slimstack_lifecycle_event_handler",
     default=None,
 )
+_callback_handlers: ContextVar[tuple[Callable[[LifecycleEvent], Any], ...]] = ContextVar(
+    "slimstack_callback_handlers",
+    default=(),
+)
+
+
+def _resolve_callbacks(
+    callbacks: Sequence[CallbackLike] | None,
+) -> tuple[Callable[[LifecycleEvent], Any], ...]:
+    """Validate and normalize callback handlers into a tuple of callables."""
+    if not callbacks:
+        return ()
+    resolved: list[Callable[[LifecycleEvent], Any]] = []
+    for item in callbacks:
+        on_event = getattr(item, "on_event", None)
+        if callable(on_event):
+            resolved.append(on_event)
+        elif callable(item):
+            resolved.append(item)
+        else:
+            raise TypeError(
+                f"Callback must implement on_event(event) or be callable, got {type(item).__name__}."
+            )
+    return tuple(resolved)
 
 
 def _emit_event(event: LifecycleEvent) -> None:
@@ -137,3 +177,25 @@ def _emit_event(event: LifecycleEvent) -> None:
     handler = _event_handler.get()
     if handler is not None:
         handler(event)
+
+
+async def _aemit_event(event: LifecycleEvent) -> None:
+    """Emit a lifecycle event to the internal hook and all scoped callbacks.
+
+    Callback exceptions are isolated per handler and logged via ``slimstack.events``,
+    while ``asyncio.CancelledError`` and ``GeneratorExit`` propagate immediately.
+    """
+    _emit_event(event)
+    for cb in _callback_handlers.get():
+        try:
+            result = cb(event)
+            if inspect.isawaitable(result):
+                await result
+        except (asyncio.CancelledError, GeneratorExit):
+            raise
+        except Exception:
+            _logger.exception(
+                "Callback handler %r failed while handling %s",
+                cb,
+                event.event,
+            )

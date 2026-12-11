@@ -24,6 +24,7 @@ from slimstack.context import (
 from slimstack.events import (
     AgentEndEvent,
     AgentStartEvent,
+    CallbackLike,
     ExecutionStatus,
     IterationEvent,
     ModelEndEvent,
@@ -31,7 +32,9 @@ from slimstack.events import (
     ToolEndEvent,
     ToolErrorEvent,
     ToolStartEvent,
-    _emit_event,
+    _aemit_event,
+    _callback_handlers,
+    _resolve_callbacks,
 )
 from slimstack.models import Model, ModelTimeoutError
 from slimstack.tokens import ContextBudgetExceededError, TokenCounter
@@ -131,6 +134,7 @@ class Agent:
         max_tool_executions: int | None = None,
         deadline: float | None = None,
         raise_on_max_iterations: bool = False,
+        callbacks: Sequence[CallbackLike] | None = None,
     ) -> None:
         self.model = model
         if isinstance(tools, ToolRegistry):
@@ -191,6 +195,7 @@ class Agent:
         self.max_tool_executions = max_tool_executions
         self.deadline = float(deadline) if deadline is not None else None
         self.raise_on_max_iterations = bool(raise_on_max_iterations)
+        self.callbacks = _resolve_callbacks(callbacks)
 
     @property
     def available_input_tokens(self) -> int | None:
@@ -295,7 +300,7 @@ class Agent:
         """Execute tool calls concurrently, emitting tool lifecycle events and preserving order."""
 
         async def _execute_one(tc: ToolCall) -> Message:
-            _emit_event(
+            await _aemit_event(
                 ToolStartEvent(
                     run_id=run_id,
                     tool_name=tc.name,
@@ -308,7 +313,7 @@ class Agent:
             result = await self.tools.aexecute(tc, timeout=self.tool_timeout)
             duration_ms = (time.perf_counter() - t0) * 1000.0
             if result.success:
-                _emit_event(
+                await _aemit_event(
                     ToolEndEvent(
                         run_id=run_id,
                         tool_name=tc.name,
@@ -319,7 +324,7 @@ class Agent:
                     )
                 )
             else:
-                _emit_event(
+                await _aemit_event(
                     ToolErrorEvent(
                         run_id=run_id,
                         tool_name=tc.name,
@@ -366,19 +371,33 @@ class Agent:
                 requested=len(tool_calls),
             )
 
+    def _scoped_callbacks(
+        self, callbacks: Sequence[CallbackLike] | None
+    ) -> tuple[Callable[[Any], Any], ...]:
+        extra = _resolve_callbacks(callbacks)
+        return (*self.callbacks, *extra) if extra else self.callbacks
+
     async def run(
         self,
         input_or_messages: str | Sequence[Message],
+        *,
+        callbacks: Sequence[CallbackLike] | None = None,
         **kwargs: Any,
     ) -> AgentResult:
         """Run the agent loop until the model returns text or a termination limit is reached."""
+        scoped = self._scoped_callbacks(callbacks)
         run_deadline = self._resolve_run_deadline()
         if run_deadline is None:
-            return await self._run_loop(input_or_messages, **kwargs)
+            token = _callback_handlers.set(scoped)
+            try:
+                return await self._run_loop(input_or_messages, **kwargs)
+            finally:
+                _callback_handlers.reset(token)
 
         remaining = run_deadline - asyncio.get_running_loop().time()
         if remaining <= 0:
             raise AgentTimeoutError("Agent execution deadline already exceeded.")
+        token = _callback_handlers.set(scoped)
         try:
             return await asyncio.wait_for(
                 self._run_loop(input_or_messages, **kwargs),
@@ -388,6 +407,8 @@ class Agent:
             raise AgentTimeoutError(
                 "Agent execution timed out before completion."
             ) from None
+        finally:
+            _callback_handlers.reset(token)
 
     async def _run_loop(
         self,
@@ -395,7 +416,7 @@ class Agent:
         **kwargs: Any,
     ) -> AgentResult:
         run_id = uuid.uuid4().hex
-        _emit_event(
+        await _aemit_event(
             AgentStartEvent(
                 run_id=run_id,
                 model=self.model.model_name,
@@ -415,7 +436,7 @@ class Agent:
 
             while iteration < self.max_iterations:
                 iteration += 1
-                _emit_event(IterationEvent(run_id=run_id, iteration=iteration))
+                await _aemit_event(IterationEvent(run_id=run_id, iteration=iteration))
                 tool_schemas = self.tools.get_schemas() if len(self.tools) > 0 else None
                 request_history = self._prepare_context(
                     history,
@@ -423,7 +444,7 @@ class Agent:
                     fallback_history=[*fallback_base, *fallback_added],
                 )
 
-                _emit_event(
+                await _aemit_event(
                     ModelStartEvent(
                         run_id=run_id,
                         model=self.model.model_name,
@@ -446,7 +467,7 @@ class Agent:
                         ) from None
                 else:
                     last_response = await coro
-                _emit_event(
+                await _aemit_event(
                     ModelEndEvent(
                         run_id=run_id,
                         model=self.model.model_name,
@@ -504,7 +525,9 @@ class Agent:
             status = "cancelled"
             raise
         finally:
-            _emit_event(AgentEndEvent(run_id=run_id, iterations=iteration, status=status))
+            await _aemit_event(
+                AgentEndEvent(run_id=run_id, iterations=iteration, status=status)
+            )
 
     def _deadline_timeout_message(self) -> str:
         if self.run_timeout is not None and self.deadline is None:
@@ -531,23 +554,26 @@ class Agent:
     async def astream(
         self,
         input_or_messages: str | Sequence[Message],
+        *,
+        callbacks: Sequence[CallbackLike] | None = None,
         **kwargs: Any,
     ) -> AsyncIterator[StreamChunk]:
         """Stream model chunks across tool-calling turns until completion or termination limit."""
         loop = asyncio.get_running_loop()
         run_deadline = self._resolve_run_deadline()
         run_id = uuid.uuid4().hex
+        token = _callback_handlers.set(self._scoped_callbacks(callbacks))
 
-        _emit_event(
-            AgentStartEvent(
-                run_id=run_id,
-                model=self.model.model_name,
-                max_iterations=self.max_iterations,
-            )
-        )
         iteration = 0
         status: ExecutionStatus = "failed"
         try:
+            await _aemit_event(
+                AgentStartEvent(
+                    run_id=run_id,
+                    model=self.model.model_name,
+                    max_iterations=self.max_iterations,
+                )
+            )
             history, fallback_base, turn_messages = await self._await_with_run_deadline(
                 self._init_run_history(input_or_messages), run_deadline
             )
@@ -556,7 +582,7 @@ class Agent:
 
             while iteration < self.max_iterations:
                 iteration += 1
-                _emit_event(IterationEvent(run_id=run_id, iteration=iteration))
+                await _aemit_event(IterationEvent(run_id=run_id, iteration=iteration))
                 tool_schemas = self.tools.get_schemas() if len(self.tools) > 0 else None
                 request_history = self._prepare_context(
                     history,
@@ -571,7 +597,7 @@ class Agent:
                 model_deadline = (
                     loop.time() + self.model_timeout if self.model_timeout is not None else None
                 )
-                _emit_event(
+                await _aemit_event(
                     ModelStartEvent(
                         run_id=run_id,
                         model=self.model.model_name,
@@ -643,7 +669,7 @@ class Agent:
                         yield chunk
                 finally:
                     await stream.aclose()
-                _emit_event(
+                await _aemit_event(
                     ModelEndEvent(
                         run_id=run_id,
                         model=self.model.model_name,
@@ -689,7 +715,12 @@ class Agent:
             status = "cancelled"
             raise
         finally:
-            _emit_event(AgentEndEvent(run_id=run_id, iterations=iteration, status=status))
+            try:
+                await _aemit_event(
+                    AgentEndEvent(run_id=run_id, iterations=iteration, status=status)
+                )
+            finally:
+                _callback_handlers.reset(token)
 
 
 async def run_agent(
@@ -709,6 +740,7 @@ async def run_agent(
     max_tool_executions: int | None = None,
     deadline: float | None = None,
     raise_on_max_iterations: bool = False,
+    callbacks: Sequence[CallbackLike] | None = None,
     **kwargs: Any,
 ) -> AgentResult:
     """Convenience helper to run an agent loop in a single asynchronous call."""
@@ -728,5 +760,6 @@ async def run_agent(
         max_tool_executions=max_tool_executions,
         deadline=deadline,
         raise_on_max_iterations=raise_on_max_iterations,
+        callbacks=callbacks,
     )
     return await agent.run(input_or_messages, **kwargs)

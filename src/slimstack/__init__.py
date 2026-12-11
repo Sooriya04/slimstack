@@ -17,6 +17,7 @@ from slimstack.context import MemoryOperationError
 from slimstack.events import (
     AgentEndEvent,
     AgentStartEvent,
+    CallbackHandler,
     ExecutionStatus,
     IterationEvent,
     LifecycleEvent,
@@ -72,6 +73,7 @@ __all__ = [
     "AgentStartEvent",
     "AgentTerminationError",
     "AgentTimeoutError",
+    "CallbackHandler",
     "Chunk",
     "Chunker",
     "ContextBudgetExceededError",
