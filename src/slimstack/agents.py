@@ -474,8 +474,9 @@ class Agent:
                 correction_history.append(
                     Message(role="user", content="\n\n".join(prompt_parts))
                 )
+                request_history = self._prepare_context(correction_history, None)
                 current_response = await self._call_model_turn(
-                    correction_history,
+                    request_history,
                     None,  # never trigger tool calls during output correction
                     model_kwargs,
                     run_id=run_id,

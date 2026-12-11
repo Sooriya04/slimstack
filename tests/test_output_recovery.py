@@ -232,3 +232,48 @@ async def test_output_correction_distinct_from_model_retry_policy(
     assert res.parsed_output == _Profile(name="Bob", age=22)
     assert res.output_corrections == 1
     assert calls == 3
+
+
+@pytest.mark.asyncio
+async def test_output_correction_respects_max_context_tokens_trimming() -> None:
+    """Output-correction retries must trim correction_history via _prepare_context."""
+    from slimstack.types import Message
+
+    seen_payloads: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen_payloads.append(json.loads(req.read()))
+        if len(seen_payloads) == 1:
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"role": "assistant", "content": "not json"}}]},
+            )
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"role": "assistant", "content": '{"name": "Ada", "age": 30}'}}]},
+        )
+
+    m = Model(model_name="gpt-4o", client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    agent = Agent(
+        model=m,
+        output_config=OutputConfig(output_type=_Profile, max_retries=1),
+        max_context_tokens=30,
+        token_counter=lambda _: 10,
+    )
+    history = [
+        Message(role="system", content="Sys"),
+        Message(role="user", content="Old Q"),
+        Message(role="assistant", content="Old A"),
+        Message(role="user", content="Current Q"),
+    ]
+    res = await agent.run(history)
+
+    assert res.parsed_output == _Profile(name="Ada", age=30)
+    assert res.output_corrections == 1
+    assert len(seen_payloads) == 2
+    # Correction request must fit within 30 tokens (<= 3 messages @ 10 tokens each)
+    corr_msgs = seen_payloads[1]["messages"]
+    assert len(corr_msgs) <= 3
+    assert corr_msgs[0] == {"role": "system", "content": "Sys"}
+    assert "not json" in corr_msgs[-1]["content"]
+    assert all(msg["content"] not in ("Old Q", "Old A") for msg in corr_msgs)
