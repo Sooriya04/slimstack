@@ -287,3 +287,112 @@ async def test_agent_astream_model_timeout_run_timeout_and_cancellation() -> Non
     with pytest.raises(asyncio.CancelledError):
         await task
     assert stream_closed is True
+
+
+@pytest.mark.asyncio
+async def test_model_astream_timeout_during_retry_backoff() -> None:
+    """Model.astream() request_timeout aborts retry backoff sleep without extra attempts."""
+    attempts = 0
+
+    def busy_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(503, text="busy")
+
+    model = Model(
+        model_name="gpt-4o",
+        client=httpx.AsyncClient(transport=httpx.MockTransport(busy_handler)),
+        retry_policy=RetryPolicy(max_attempts=4, initial_delay=5.0, max_delay=5.0, jitter=0.0),
+        request_timeout=0.03,
+    )
+    with pytest.raises(ModelTimeoutError):
+        async for _ in model.astream([Message(role="user", content="hi")]):
+            pass
+    assert attempts == 1
+
+
+@pytest.mark.asyncio
+async def test_agent_astream_run_timeout_during_tool_execution() -> None:
+    """Agent.astream() run_timeout triggers AgentTimeoutError if tool execution exceeds deadline."""
+    @tool
+    async def hang_tool() -> str:
+        await asyncio.sleep(5)
+        return "never"
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        sse = (
+            'data: {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1", '
+            '"function": {"name": "hang_tool", "arguments": "{}"}}]}, "finish_reason": "tool_calls"}]}\n\n'
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, content=sse.encode(), headers={"Content-Type": "text/event-stream"})
+
+    mem = ConversationBufferMemory()
+    model = Model(model_name="gpt-4o", client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    agent = Agent(model=model, tools=[hang_tool], memory=mem, run_timeout=0.03)
+
+    with pytest.raises(AgentTimeoutError):
+        async for _ in agent.astream("Run tool"):
+            pass
+    assert await mem.get_messages() == []
+
+
+@pytest.mark.asyncio
+async def test_agent_run_model_timeout_aborts_model_retries() -> None:
+    """Agent.run() model_timeout cancels Model's retry backoff without additional attempts."""
+    attempts = 0
+
+    def busy_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(503, text="busy")
+
+    model = Model(
+        model_name="gpt-4o",
+        client=httpx.AsyncClient(transport=httpx.MockTransport(busy_handler)),
+        retry_policy=RetryPolicy(max_attempts=4, initial_delay=5.0, max_delay=5.0, jitter=0.0),
+    )
+    agent = Agent(model=model, model_timeout=0.03)
+
+    with pytest.raises(ModelTimeoutError):
+        await agent.run("Hi")
+    assert attempts == 1
+
+
+@pytest.mark.asyncio
+async def test_agent_astream_run_timeout_during_slow_memory_load_and_persist() -> None:
+    """Agent.astream() run_timeout bounds both memory retrieval and memory persistence."""
+    class SlowLoadMemory:
+        async def add(self, message: Message) -> None:
+            pass
+
+        async def get_messages(self) -> list[Message]:
+            await asyncio.sleep(5)
+            return []
+
+    class SlowPersistMemory:
+        async def add(self, message: Message) -> None:
+            await asyncio.sleep(5)
+
+        async def get_messages(self) -> list[Message]:
+            return []
+
+    sse = 'data: {"choices": [{"delta": {"content": "hi"}, "finish_reason": "stop"}]}\n\ndata: [DONE]\n\n'
+    model = Model(
+        model_name="gpt-4o",
+        client=httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(200, content=sse.encode(), headers={"Content-Type": "text/event-stream"})
+            )
+        ),
+    )
+
+    a_load = Agent(model=model, memory=SlowLoadMemory(), run_timeout=0.03)
+    with pytest.raises(AgentTimeoutError):
+        async for _ in a_load.astream("Hi"):
+            pass
+
+    a_persist = Agent(model=model, memory=SlowPersistMemory(), run_timeout=0.03)
+    with pytest.raises(AgentTimeoutError):
+        chunks = [c async for c in a_persist.astream("Hi")]
+        assert chunks  # pragma: no cover

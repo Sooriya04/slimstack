@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Sequence
 from typing import Any, Callable
 
 from pydantic import BaseModel, ConfigDict
@@ -311,6 +311,25 @@ class Agent:
             max_iterations_reached=True,
         )
 
+    async def _await_with_run_deadline(
+        self,
+        coro: Awaitable[Any],
+        run_deadline: float | None,
+    ) -> Any:
+        if run_deadline is None:
+            return await coro
+        remaining = run_deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            raise AgentTimeoutError(
+                f"Agent execution timed out after {self.run_timeout}s."
+            )
+        try:
+            return await asyncio.wait_for(coro, timeout=remaining)
+        except asyncio.TimeoutError:
+            raise AgentTimeoutError(
+                f"Agent execution timed out after {self.run_timeout}s."
+            ) from None
+
     async def astream(
         self,
         input_or_messages: str | Sequence[Message],
@@ -320,7 +339,9 @@ class Agent:
         loop = asyncio.get_running_loop()
         run_deadline = loop.time() + self.run_timeout if self.run_timeout is not None else None
 
-        history, fallback_base, turn_messages = await self._init_run_history(input_or_messages)
+        history, fallback_base, turn_messages = await self._await_with_run_deadline(
+            self._init_run_history(input_or_messages), run_deadline
+        )
         fallback_added: list[Message] = []
         iteration = 0
 
@@ -413,30 +434,21 @@ class Agent:
             turn_messages.append(assistant_msg)
             fallback_added.append(assistant_msg)
             if not tool_calls:
-                await persist_memory_turn(self.memory, turn_messages)
+                await self._await_with_run_deadline(
+                    persist_memory_turn(self.memory, turn_messages), run_deadline
+                )
                 return
 
-            if run_deadline is not None:
-                run_rem = run_deadline - loop.time()
-                if run_rem <= 0:
-                    raise AgentTimeoutError(
-                        f"Agent execution timed out after {self.run_timeout}s."
-                    )
-                try:
-                    tool_msgs = await asyncio.wait_for(
-                        self._execute_tool_calls(tool_calls), timeout=run_rem
-                    )
-                except asyncio.TimeoutError:
-                    raise AgentTimeoutError(
-                        f"Agent execution timed out after {self.run_timeout}s."
-                    ) from None
-            else:
-                tool_msgs = await self._execute_tool_calls(tool_calls)
+            tool_msgs = await self._await_with_run_deadline(
+                self._execute_tool_calls(tool_calls), run_deadline
+            )
             history.extend(tool_msgs)
             turn_messages.extend(tool_msgs)
             fallback_added.extend(tool_msgs)
 
-        await persist_memory_turn(self.memory, turn_messages)
+        await self._await_with_run_deadline(
+            persist_memory_turn(self.memory, turn_messages), run_deadline
+        )
 
 
 async def run_agent(
