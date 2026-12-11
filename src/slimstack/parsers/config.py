@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from slimstack.parsers.base import OutputParser
 from slimstack.parsers.json import JsonParser
@@ -24,6 +24,14 @@ class OutputConfig(BaseModel):
     mode: OutputMode = "auto"
     strict: bool = False
     schema_name: str | None = None
+    max_retries: int = Field(default=0, ge=0)
+
+    @field_validator("max_retries", mode="before")
+    @classmethod
+    def _reject_bool_max_retries(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("max_retries must be an integer, not bool.")
+        return value
 
     @field_validator("parser")
     @classmethod

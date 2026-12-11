@@ -29,6 +29,7 @@ from slimstack.events import (
     IterationEvent,
     ModelEndEvent,
     ModelStartEvent,
+    OutputCorrectionEvent,
     ToolEndEvent,
     ToolErrorEvent,
     ToolStartEvent,
@@ -37,7 +38,7 @@ from slimstack.events import (
     _resolve_callbacks,
 )
 from slimstack.models import Model, ModelTimeoutError
-from slimstack.parsers.base import OutputParser
+from slimstack.parsers.base import OutputParser, OutputParserError
 from slimstack.parsers.config import OutputConfig, resolve_output_config
 from slimstack.tokens import ContextBudgetExceededError, TokenCounter
 from slimstack.tools.decorators import Tool
@@ -104,6 +105,8 @@ class AgentResult(BaseModel):
     max_iterations_reached: bool = False
     termination_reason: TerminationReason = "completed"
     tool_executions: int = 0
+    parsed_output: Any = None
+    output_corrections: int = 0
 
     @property
     def message(self) -> Message:
@@ -389,6 +392,129 @@ class Agent:
             return kwargs
         return {**kwargs, "response_format": rf}
 
+    async def _call_model_turn(
+        self,
+        request_history: Sequence[Message],
+        tool_schemas: list[dict[str, Any]] | None,
+        model_kwargs: dict[str, Any],
+        *,
+        run_id: str,
+        iteration: int,
+    ) -> ModelResponse:
+        await _aemit_event(
+            ModelStartEvent(
+                run_id=run_id,
+                model=self.model.model_name,
+                iteration=iteration,
+                message_count=len(request_history),
+                stream=False,
+            )
+        )
+        coro = self.model.agenerate(
+            list(request_history),
+            tools=tool_schemas,
+            **model_kwargs,
+        )
+        if self.model_timeout is not None:
+            try:
+                response = await asyncio.wait_for(coro, timeout=self.model_timeout)
+            except asyncio.TimeoutError:
+                raise ModelTimeoutError(
+                    f"Agent model call timed out after {self.model_timeout}s."
+                ) from None
+        else:
+            response = await coro
+        await _aemit_event(
+            ModelEndEvent(
+                run_id=run_id,
+                model=self.model.model_name,
+                iteration=iteration,
+                stream=False,
+                usage=response.usage,
+            )
+        )
+        return response
+
+    async def _parse_and_correct_output(
+        self,
+        history: list[Message],
+        turn_messages: list[Message],
+        last_response: ModelResponse,
+        model_kwargs: dict[str, Any],
+        *,
+        run_id: str,
+        iteration: int,
+    ) -> tuple[ModelResponse, Any, int]:
+        if self.output_config is None:
+            return last_response, None, 0
+
+        parser = self.output_config.resolve_parser()
+        raw_text = last_response.message.content or ""
+        try:
+            return last_response, parser.parse(raw_text), 0
+        except OutputParserError as initial_exc:
+            if self.output_config.max_retries == 0:
+                raise
+
+            instructions = parser.get_format_instructions()
+            current_response = last_response
+            current_exc: OutputParserError = initial_exc
+            correction_history = list(history)
+
+            for attempt in range(1, self.output_config.max_retries + 1):
+                prompt_parts = [
+                    "Your previous response could not be parsed or validated.",
+                    f"Error: {current_exc}",
+                    f"Previous output:\n{current_exc.raw_output if current_exc.raw_output is not None else ''}",
+                ]
+                if instructions:
+                    prompt_parts.append(f"Format instructions:\n{instructions}")
+                prompt_parts.append("Please return a corrected response only.")
+
+                correction_history.append(
+                    Message(role="user", content="\n\n".join(prompt_parts))
+                )
+                current_response = await self._call_model_turn(
+                    correction_history,
+                    None,  # never trigger tool calls during output correction
+                    model_kwargs,
+                    run_id=run_id,
+                    iteration=iteration,
+                )
+                correction_history.append(current_response.message)
+                candidate_text = current_response.message.content or ""
+
+                try:
+                    parsed = parser.parse(candidate_text)
+                    await _aemit_event(
+                        OutputCorrectionEvent(
+                            run_id=run_id,
+                            iteration=iteration,
+                            attempt=attempt,
+                            error=str(current_exc),
+                            succeeded=True,
+                        )
+                    )
+                    history[-1] = current_response.message
+                    turn_messages[-1] = current_response.message
+                    return current_response, parsed, attempt
+                except OutputParserError as retry_exc:
+                    await _aemit_event(
+                        OutputCorrectionEvent(
+                            run_id=run_id,
+                            iteration=iteration,
+                            attempt=attempt,
+                            error=str(retry_exc),
+                            succeeded=False,
+                        )
+                    )
+                    current_exc = retry_exc
+                    if attempt == self.output_config.max_retries:
+                        current_exc.original_error = initial_exc
+                        raise current_exc from initial_exc
+
+            raise initial_exc  # pragma: no cover
+
     def _scoped_callbacks(
         self, callbacks: Sequence[CallbackLike] | None
     ) -> tuple[Callable[[Any], Any], ...]:
@@ -462,38 +588,13 @@ class Agent:
                     fallback_history=[*fallback_base, *fallback_added],
                 )
 
-                await _aemit_event(
-                    ModelStartEvent(
-                        run_id=run_id,
-                        model=self.model.model_name,
-                        iteration=iteration,
-                        message_count=len(request_history),
-                        stream=False,
-                    )
-                )
                 model_kwargs = self._build_model_kwargs(kwargs)
-                coro = self.model.agenerate(
+                last_response = await self._call_model_turn(
                     request_history,
-                    tools=tool_schemas,
-                    **model_kwargs,
-                )
-                if self.model_timeout is not None:
-                    try:
-                        last_response = await asyncio.wait_for(coro, timeout=self.model_timeout)
-                    except asyncio.TimeoutError:
-                        raise ModelTimeoutError(
-                            f"Agent model call timed out after {self.model_timeout}s."
-                        ) from None
-                else:
-                    last_response = await coro
-                await _aemit_event(
-                    ModelEndEvent(
-                        run_id=run_id,
-                        model=self.model.model_name,
-                        iteration=iteration,
-                        stream=False,
-                        usage=last_response.usage,
-                    )
+                    tool_schemas,
+                    model_kwargs,
+                    run_id=run_id,
+                    iteration=iteration,
                 )
                 history.append(last_response.message)
                 turn_messages.append(last_response.message)
@@ -501,6 +602,18 @@ class Agent:
 
                 # If model returned no tool calls, generation is complete
                 if not last_response.message.tool_calls:
+                    (
+                        last_response,
+                        parsed_output,
+                        output_corrections,
+                    ) = await self._parse_and_correct_output(
+                        history,
+                        turn_messages,
+                        last_response,
+                        model_kwargs,
+                        run_id=run_id,
+                        iteration=iteration,
+                    )
                     await persist_memory_turn(self.memory, turn_messages)
                     status = "completed"
                     return AgentResult(
@@ -510,6 +623,8 @@ class Agent:
                         max_iterations_reached=False,
                         termination_reason="completed",
                         tool_executions=tool_executions,
+                        parsed_output=parsed_output,
+                        output_corrections=output_corrections,
                     )
 
                 self._check_tool_execution_budget(

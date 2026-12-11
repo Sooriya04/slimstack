@@ -10,9 +10,16 @@ T_co = TypeVar("T_co", covariant=True)
 class OutputParserError(Exception):
     """Base exception raised by SlimStack output parsers."""
 
-    def __init__(self, message: str, *, raw_output: str | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        raw_output: str | None = None,
+        original_error: OutputParserError | None = None,
+    ) -> None:
         super().__init__(message)
         self.raw_output = raw_output
+        self.original_error = original_error
 
 
 class OutputParseError(OutputParserError):

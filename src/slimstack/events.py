@@ -115,6 +115,19 @@ class ToolErrorEvent(BaseModel):
     duration_ms: float = Field(default=0.0, ge=0.0)
 
 
+class OutputCorrectionEvent(BaseModel):
+    """Emitted after each bounded structured-output correction attempt."""
+
+    model_config = ConfigDict(frozen=True)
+
+    event: Literal["on_output_correction"] = "on_output_correction"
+    run_id: str = ""
+    iteration: int
+    attempt: int
+    error: str
+    succeeded: bool
+
+
 LifecycleEvent = Union[
     AgentStartEvent,
     AgentEndEvent,
@@ -124,6 +137,7 @@ LifecycleEvent = Union[
     ToolStartEvent,
     ToolEndEvent,
     ToolErrorEvent,
+    OutputCorrectionEvent,
 ]
 
 _logger = logging.getLogger("slimstack.events")
