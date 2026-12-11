@@ -25,6 +25,9 @@ from slimstack.events import (
     IterationEvent,
     ModelEndEvent,
     ModelStartEvent,
+    ToolEndEvent,
+    ToolErrorEvent,
+    ToolStartEvent,
     _emit_event,
 )
 from slimstack.models import Model, ModelTimeoutError
@@ -282,23 +285,49 @@ class Agent:
     async def _execute_tool_calls(
         self,
         tool_calls: Sequence[ToolCall],
+        *,
+        iteration: int = 1,
     ) -> list[Message]:
-        """Execute tool calls concurrently, preserving input order and optional concurrency cap."""
-        if self.max_tool_concurrency is None:
-            return list(
-                await asyncio.gather(
-                    *(
-                        self.tools.aexecute_to_message(tc, timeout=self.tool_timeout)
-                        for tc in tool_calls
-                    )
+        """Execute tool calls concurrently, emitting tool lifecycle events and preserving order."""
+
+        async def _execute_one(tc: ToolCall) -> Message:
+            _emit_event(
+                ToolStartEvent(
+                    tool_name=tc.name,
+                    tool_call_id=tc.id,
+                    iteration=iteration,
+                    arguments=dict(tc.arguments),
                 )
             )
+            result = await self.tools.aexecute(tc, timeout=self.tool_timeout)
+            if result.success:
+                _emit_event(
+                    ToolEndEvent(
+                        tool_name=tc.name,
+                        tool_call_id=tc.id,
+                        iteration=iteration,
+                        result=result.content,
+                    )
+                )
+            else:
+                _emit_event(
+                    ToolErrorEvent(
+                        tool_name=tc.name,
+                        tool_call_id=tc.id,
+                        iteration=iteration,
+                        error=result.error or result.content,
+                    )
+                )
+            return result.to_message()
+
+        if self.max_tool_concurrency is None:
+            return list(await asyncio.gather(*(_execute_one(tc) for tc in tool_calls)))
 
         semaphore = asyncio.Semaphore(self.max_tool_concurrency)
 
         async def _run_bounded(tc: ToolCall) -> Message:
             async with semaphore:
-                return await self.tools.aexecute_to_message(tc, timeout=self.tool_timeout)
+                return await _execute_one(tc)
 
         return list(await asyncio.gather(*(_run_bounded(tc) for tc in tool_calls)))
 
@@ -426,7 +455,9 @@ class Agent:
                     tool_executions, last_response.message.tool_calls
                 )
                 # Execute all requested tool calls concurrently, preserving order
-                tool_msgs = await self._execute_tool_calls(last_response.message.tool_calls)
+                tool_msgs = await self._execute_tool_calls(
+                    last_response.message.tool_calls, iteration=iteration
+                )
                 tool_executions += len(tool_msgs)
                 history.extend(tool_msgs)
                 turn_messages.extend(tool_msgs)
@@ -600,7 +631,7 @@ class Agent:
 
                 self._check_tool_execution_budget(tool_executions, tool_calls)
                 tool_msgs = await self._await_with_run_deadline(
-                    self._execute_tool_calls(tool_calls), run_deadline
+                    self._execute_tool_calls(tool_calls, iteration=iteration), run_deadline
                 )
                 tool_executions += len(tool_msgs)
                 history.extend(tool_msgs)

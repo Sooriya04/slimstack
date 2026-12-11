@@ -21,6 +21,9 @@ from slimstack.events import (
     LifecycleEvent,
     ModelEndEvent,
     ModelStartEvent,
+    ToolEndEvent,
+    ToolErrorEvent,
+    ToolStartEvent,
 )
 from slimstack.chunkers import Chunker, MarkdownChunker, RecursiveTextChunker
 from slimstack.context import reduce_context
@@ -109,9 +112,12 @@ __all__ = [
     "TextLoader",
     "TokenCounter",
     "Tool",
+    "ToolEndEvent",
     "ToolError",
+    "ToolErrorEvent",
     "ToolRegistry",
     "ToolResult",
+    "ToolStartEvent",
     "VectorRecord",
     "VectorStore",
     "VectorStoreError",

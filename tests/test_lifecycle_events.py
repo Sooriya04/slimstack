@@ -100,6 +100,8 @@ async def test_run_and_astream_multi_iteration_lifecycle_parity() -> None:
         "on_iteration",
         "on_model_start",
         "on_model_end",
+        "on_tool_start",
+        "on_tool_end",
         "on_iteration",
         "on_model_start",
         "on_model_end",
@@ -111,9 +113,9 @@ async def test_run_and_astream_multi_iteration_lifecycle_parity() -> None:
     assert isinstance(run_events[1], IterationEvent) and run_events[1].iteration == 1
     assert isinstance(run_events[2], ModelStartEvent) and run_events[2].stream is False and run_events[2].message_count == 1
     assert isinstance(run_events[3], ModelEndEvent) and run_events[3].stream is False
-    assert isinstance(run_events[4], IterationEvent) and run_events[4].iteration == 2
-    assert isinstance(run_events[5], ModelStartEvent) and run_events[5].message_count == 3
-    assert isinstance(run_events[7], AgentEndEvent) and run_events[7].iterations == 2
+    assert isinstance(run_events[6], IterationEvent) and run_events[6].iteration == 2
+    assert isinstance(run_events[7], ModelStartEvent) and run_events[7].message_count == 3
+    assert isinstance(run_events[9], AgentEndEvent) and run_events[9].iterations == 2
 
     # 2. Agent.astream() across 2 iterations
     stream_turn = 0
@@ -156,7 +158,7 @@ async def test_run_and_astream_multi_iteration_lifecycle_parity() -> None:
     assert [e.event for e in stream_events] == [e.event for e in run_events]
     assert isinstance(stream_events[2], ModelStartEvent) and stream_events[2].stream is True
     assert isinstance(stream_events[3], ModelEndEvent) and stream_events[3].stream is True
-    assert isinstance(stream_events[7], AgentEndEvent) and stream_events[7].iterations == 2
+    assert isinstance(stream_events[9], AgentEndEvent) and stream_events[9].iterations == 2
 
 
 @pytest.mark.asyncio
@@ -252,6 +254,8 @@ async def test_lifecycle_events_on_model_failure_and_early_termination() -> None
         "on_iteration",
         "on_model_start",
         "on_model_end",
+        "on_tool_start",
+        "on_tool_end",
         "on_agent_end",
     ]
 
