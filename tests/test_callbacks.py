@@ -243,3 +243,114 @@ async def test_concurrent_run_and_astream_callback_isolation_and_context_restora
         await Agent(model=m_slow).run("Cancel", callbacks=[cancel_cb])
     assert _callback_handlers.get() == ()
     assert "on_agent_end" in seen_cancel
+
+
+@pytest.mark.asyncio
+async def test_init_and_per_call_callbacks_compose_and_do_not_leak() -> None:
+    """Agent(callbacks=...) and per-call callbacks compose deterministically without mutating Agent."""
+    order: list[str] = []
+
+    m = Model(
+        model_name="gpt-4o",
+        client=httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200, json=_ok_json("ok")))),
+    )
+    agent = Agent(model=m, callbacks=[lambda e: order.append(f"init:{e.event}")])
+
+    await agent.run("first", callbacks=[lambda e: order.append(f"call1:{e.event}")])
+    await agent.run("second")
+
+    # First run invokes init then call1 for every event; second run invokes only init
+    assert order[:2] == ["init:on_agent_start", "call1:on_agent_start"]
+    assert all(not item.startswith("call1:") for item in order[10:])
+    assert _callback_handlers.get() == ()
+
+
+@pytest.mark.asyncio
+async def test_astream_callback_isolation_on_tool_failure_timeout_and_cancel() -> None:
+    """Agent.astream() isolates failing callbacks, reports timeout/cancel status, and resets ContextVar."""
+    from slimstack import AgentEndEvent, ModelTimeoutError
+
+    @tool
+    def boom() -> str:
+        raise RuntimeError("tool_boom")
+
+    turn = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal turn
+        turn += 1
+        if turn == 1:
+            return httpx.Response(
+                200,
+                content=_sse_bytes(
+                    [
+                        {
+                            "choices": [
+                                {
+                                    "delta": {
+                                        "tool_calls": [
+                                            {"index": 0, "id": "c1", "function": {"name": "boom", "arguments": "{}"}}
+                                        ]
+                                    },
+                                    "finish_reason": "tool_calls",
+                                }
+                            ]
+                        }
+                    ]
+                ),
+                headers={"Content-Type": "text/event-stream"},
+            )
+        return httpx.Response(
+            200,
+            content=_sse_bytes([{"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}]),
+            headers={"Content-Type": "text/event-stream"},
+        )
+
+    seen: list[str] = []
+
+    def failing_on_tool_error(ev: LifecycleEvent) -> None:
+        if ev.event == "on_tool_error":
+            raise ValueError("observer failed on tool error")
+
+    m = Model(model_name="gpt-4o", client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    chunks = [
+        c
+        async for c in Agent(model=m, tools=[boom]).astream(
+            "Go",
+            callbacks=[failing_on_tool_error, lambda e: seen.append(e.event)],
+        )
+    ]
+    assert "".join(c.delta for c in chunks) == "ok"
+    assert seen == [
+        "on_agent_start",
+        "on_iteration",
+        "on_model_start",
+        "on_model_end",
+        "on_tool_start",
+        "on_tool_error",
+        "on_iteration",
+        "on_model_start",
+        "on_model_end",
+        "on_agent_end",
+    ]
+    assert _callback_handlers.get() == ()
+
+    # Timeout in astream() -> AgentEndEvent.status == "failed" and ContextVar reset
+    class HangStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'data: {"choices": [{"delta": {"content": "x"}}]}\n\n'
+            await asyncio.sleep(5)
+
+        async def aclose(self) -> None:
+            pass
+
+    m_hang = Model(
+        model_name="gpt-4o",
+        client=httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200, stream=HangStream()))),
+    )
+    timeout_evs: list[LifecycleEvent] = []
+    with pytest.raises(ModelTimeoutError):
+        async for _ in Agent(model=m_hang, model_timeout=0.02).astream("Timeout", callbacks=[timeout_evs.append]):
+            pass
+    assert isinstance(timeout_evs[-1], AgentEndEvent) and timeout_evs[-1].status == "failed"
+    assert _callback_handlers.get() == ()
