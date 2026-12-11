@@ -3,9 +3,10 @@
 from collections.abc import Iterator
 from pathlib import Path
 
-import pypdf
-from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 import pytest
+
+pypdf = pytest.importorskip("pypdf")
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject  # noqa: E402
 
 from slimstack.loaders import PDFLoader, TextLoader
 from slimstack.types.documents import Document
