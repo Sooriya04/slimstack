@@ -13,6 +13,7 @@ from slimstack.agents import (
     TerminationReason,
     run_agent,
 )
+from slimstack.context import MemoryOperationError
 from slimstack.chunkers import Chunker, MarkdownChunker, RecursiveTextChunker
 from slimstack.context import reduce_context
 from slimstack.embeddings import Embedder, EmbeddingError, OpenAIEmbeddings
@@ -78,6 +79,7 @@ __all__ = [
     "MaxIterationsError",
     "MaxToolExecutionsError",
     "MemoryEntry",
+    "MemoryOperationError",
     "Model",
     "ModelError",
     "ModelTimeoutError",

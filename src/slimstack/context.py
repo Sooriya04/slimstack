@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from slimstack.tokens import (
     ContextBudgetExceededError,
@@ -183,23 +184,38 @@ def validate_memory(memory: Any) -> None:
         )
 
 
+class MemoryOperationError(RuntimeError):
+    """Raised when loading from or persisting to a Memory backend fails."""
+
+    def __init__(self, message: str, *, operation: Literal["load", "save"]) -> None:
+        super().__init__(message)
+        self.operation = operation
+
+
 async def load_memory_messages(memory: Any) -> list[Message]:
     """Retrieve stored context messages from a supported Memory instance."""
     if memory is None:
         return []
-    if hasattr(memory, "get_messages"):
-        return list(await memory.get_messages())
-    if hasattr(memory, "get"):
-        return list(await memory.get())
-    if hasattr(memory, "get_summary"):
-        summary = await memory.get_summary()
-        if summary:
-            return [
-                Message(
-                    role="system",
-                    content=f"Summary of earlier conversation:\n{summary}",
-                )
-            ]
+    try:
+        if hasattr(memory, "get_messages"):
+            return list(await memory.get_messages())
+        if hasattr(memory, "get"):
+            return list(await memory.get())
+        if hasattr(memory, "get_summary"):
+            summary = await memory.get_summary()
+            if summary:
+                return [
+                    Message(
+                        role="system",
+                        content=f"Summary of earlier conversation:\n{summary}",
+                    )
+                ]
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        raise MemoryOperationError(
+            f"Failed to load memory context: {exc}", operation="load"
+        ) from exc
     return []
 
 
@@ -244,13 +260,31 @@ def merge_memory_history(
 
 
 async def persist_memory_turn(memory: Any, turn_messages: Sequence[Message]) -> None:
-    """Persist completed non-system turn messages to Memory."""
+    """Persist completed non-system turn messages to Memory, rolling back on failure."""
     if memory is None or not turn_messages:
         return
     stores_structured = hasattr(memory, "get_messages") or hasattr(memory, "get")
-    for msg in turn_messages:
-        if msg.role == "system":
-            continue
-        if not stores_structured and not (msg.role in ("user", "assistant") and msg.content):
-            continue
-        await memory.add(msg)
+    has_msgs = hasattr(memory, "_messages")
+    has_summary = hasattr(memory, "_summary")
+    prev_msgs = list(memory._messages) if has_msgs else None
+    prev_summary = memory._summary if has_summary else None
+
+    try:
+        for msg in turn_messages:
+            if msg.role == "system":
+                continue
+            if not stores_structured and not (msg.role in ("user", "assistant") and msg.content):
+                continue
+            await memory.add(msg)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        if has_msgs and prev_msgs is not None:
+            if hasattr(memory._messages, "clear") and hasattr(memory._messages, "extend"):
+                memory._messages.clear()
+                memory._messages.extend(prev_msgs)
+        if has_summary:
+            memory._summary = prev_summary
+        raise MemoryOperationError(
+            f"Failed to persist memory turn: {exc}", operation="save"
+        ) from exc

@@ -416,6 +416,11 @@ class Agent:
             tool_executions=tool_executions,
         )
 
+    def _deadline_timeout_message(self) -> str:
+        if self.run_timeout is not None and self.deadline is None:
+            return f"Agent execution timed out after {self.run_timeout}s."
+        return "Agent execution deadline exceeded."
+
     async def _await_with_run_deadline(
         self,
         coro: Awaitable[Any],
@@ -427,15 +432,11 @@ class Agent:
         if remaining <= 0:
             if inspect.iscoroutine(coro):
                 coro.close()
-            raise AgentTimeoutError(
-                f"Agent execution timed out after {self.run_timeout}s."
-            )
+            raise AgentTimeoutError(self._deadline_timeout_message())
         try:
             return await asyncio.wait_for(coro, timeout=remaining)
         except asyncio.TimeoutError:
-            raise AgentTimeoutError(
-                f"Agent execution timed out after {self.run_timeout}s."
-            ) from None
+            raise AgentTimeoutError(self._deadline_timeout_message()) from None
 
     async def astream(
         self,
@@ -473,9 +474,7 @@ class Agent:
                 while True:
                     run_rem = run_deadline - loop.time() if run_deadline is not None else None
                     if run_rem is not None and run_rem <= 0:
-                        raise AgentTimeoutError(
-                            f"Agent execution timed out after {self.run_timeout}s."
-                        )
+                        raise AgentTimeoutError(self._deadline_timeout_message())
                     model_rem = (
                         model_deadline - loop.time() if model_deadline is not None else None
                     )
@@ -509,7 +508,7 @@ class Agent:
                     except asyncio.TimeoutError:
                         if run_won:
                             raise AgentTimeoutError(
-                                f"Agent execution timed out after {self.run_timeout}s."
+                                self._deadline_timeout_message()
                             ) from None
                         raise ModelTimeoutError(
                             f"Agent model stream timed out after {self.model_timeout}s."
