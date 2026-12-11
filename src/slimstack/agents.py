@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
+import math
 from collections.abc import AsyncIterator, Awaitable, Sequence
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, ConfigDict
 
@@ -25,8 +27,51 @@ from slimstack.types.engine import ModelResponse, StreamChunk
 from slimstack.types.messages import Message, ToolCall
 
 
+TerminationReason = Literal[
+    "completed",
+    "max_iterations",
+    "max_tool_executions",
+    "deadline_exceeded",
+]
+
+
 class AgentTimeoutError(TimeoutError):
-    """Exception raised when an Agent run exceeds its configured run_timeout."""
+    """Exception raised when an Agent run exceeds its configured run_timeout or deadline."""
+
+    reason: TerminationReason = "deadline_exceeded"
+
+
+class AgentTerminationError(RuntimeError):
+    """Base exception raised when an Agent terminates due to an execution limit."""
+
+    def __init__(self, message: str, *, reason: TerminationReason) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+class MaxIterationsError(AgentTerminationError):
+    """Exception raised when an Agent reaches max_iterations with raise_on_max_iterations=True."""
+
+    def __init__(self, max_iterations: int) -> None:
+        super().__init__(
+            f"Agent exceeded max_iterations ({max_iterations}).",
+            reason="max_iterations",
+        )
+        self.max_iterations = max_iterations
+
+
+class MaxToolExecutionsError(AgentTerminationError):
+    """Exception raised when requested tool calls would exceed max_tool_executions."""
+
+    def __init__(self, limit: int, executed: int, requested: int) -> None:
+        super().__init__(
+            f"Tool execution limit ({limit}) would be exceeded "
+            f"(executed={executed}, requested={requested}).",
+            reason="max_tool_executions",
+        )
+        self.limit = limit
+        self.executed = executed
+        self.requested = requested
 
 
 class AgentResult(BaseModel):
@@ -38,6 +83,8 @@ class AgentResult(BaseModel):
     messages: tuple[Message, ...]
     iterations: int
     max_iterations_reached: bool = False
+    termination_reason: TerminationReason = "completed"
+    tool_executions: int = 0
 
     @property
     def message(self) -> Message:
@@ -67,6 +114,9 @@ class Agent:
         model_timeout: float | None = None,
         tool_timeout: float | None = None,
         run_timeout: float | None = None,
+        max_tool_executions: int | None = None,
+        deadline: float | None = None,
+        raise_on_max_iterations: bool = False,
     ) -> None:
         self.model = model
         if isinstance(tools, ToolRegistry):
@@ -112,6 +162,21 @@ class Agent:
         self.model_timeout = _validate_timeout(model_timeout, "model_timeout")
         self.tool_timeout = _validate_timeout(tool_timeout, "tool_timeout")
         self.run_timeout = _validate_timeout(run_timeout, "run_timeout")
+        if max_tool_executions is not None and (
+            isinstance(max_tool_executions, bool)
+            or not isinstance(max_tool_executions, int)
+            or max_tool_executions < 0
+        ):
+            raise ValueError("max_tool_executions must be a non-negative integer or None.")
+        if deadline is not None and (
+            isinstance(deadline, bool)
+            or not isinstance(deadline, (int, float))
+            or not math.isfinite(deadline)
+        ):
+            raise ValueError("deadline must be a finite monotonic timestamp or None.")
+        self.max_tool_executions = max_tool_executions
+        self.deadline = float(deadline) if deadline is not None else None
+        self.raise_on_max_iterations = bool(raise_on_max_iterations)
 
     @property
     def available_input_tokens(self) -> int | None:
@@ -229,22 +294,51 @@ class Agent:
 
         return list(await asyncio.gather(*(_run_bounded(tc) for tc in tool_calls)))
 
+    def _resolve_run_deadline(self) -> float | None:
+        loop = asyncio.get_running_loop()
+        candidates: list[float] = []
+        if self.run_timeout is not None:
+            candidates.append(loop.time() + self.run_timeout)
+        if self.deadline is not None:
+            candidates.append(self.deadline)
+        return min(candidates) if candidates else None
+
+    def _check_tool_execution_budget(
+        self,
+        executed_tools: int,
+        tool_calls: Sequence[ToolCall],
+    ) -> None:
+        if (
+            self.max_tool_executions is not None
+            and executed_tools + len(tool_calls) > self.max_tool_executions
+        ):
+            raise MaxToolExecutionsError(
+                limit=self.max_tool_executions,
+                executed=executed_tools,
+                requested=len(tool_calls),
+            )
+
     async def run(
         self,
         input_or_messages: str | Sequence[Message],
         **kwargs: Any,
     ) -> AgentResult:
-        """Run the agent loop until the model returns text or max_iterations is reached."""
-        if self.run_timeout is None:
+        """Run the agent loop until the model returns text or a termination limit is reached."""
+        run_deadline = self._resolve_run_deadline()
+        if run_deadline is None:
             return await self._run_loop(input_or_messages, **kwargs)
+
+        remaining = run_deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            raise AgentTimeoutError("Agent execution deadline already exceeded.")
         try:
             return await asyncio.wait_for(
                 self._run_loop(input_or_messages, **kwargs),
-                timeout=self.run_timeout,
+                timeout=remaining,
             )
         except asyncio.TimeoutError:
             raise AgentTimeoutError(
-                f"Agent execution timed out after {self.run_timeout}s."
+                "Agent execution timed out before completion."
             ) from None
 
     async def _run_loop(
@@ -256,6 +350,7 @@ class Agent:
         fallback_added: list[Message] = []
 
         iteration = 0
+        tool_executions = 0
         last_response: ModelResponse | None = None
 
         while iteration < self.max_iterations:
@@ -293,22 +388,32 @@ class Agent:
                     messages=tuple(history),
                     iterations=iteration,
                     max_iterations_reached=False,
+                    termination_reason="completed",
+                    tool_executions=tool_executions,
                 )
 
+            self._check_tool_execution_budget(
+                tool_executions, last_response.message.tool_calls
+            )
             # Execute all requested tool calls concurrently, preserving order
             tool_msgs = await self._execute_tool_calls(last_response.message.tool_calls)
+            tool_executions += len(tool_msgs)
             history.extend(tool_msgs)
             turn_messages.extend(tool_msgs)
             fallback_added.extend(tool_msgs)
 
         # Iteration limit reached without terminal text response
         assert last_response is not None
+        if self.raise_on_max_iterations:
+            raise MaxIterationsError(self.max_iterations)
         await persist_memory_turn(self.memory, turn_messages)
         return AgentResult(
             response=last_response,
             messages=tuple(history),
             iterations=iteration,
             max_iterations_reached=True,
+            termination_reason="max_iterations",
+            tool_executions=tool_executions,
         )
 
     async def _await_with_run_deadline(
@@ -320,6 +425,8 @@ class Agent:
             return await coro
         remaining = run_deadline - asyncio.get_running_loop().time()
         if remaining <= 0:
+            if inspect.iscoroutine(coro):
+                coro.close()
             raise AgentTimeoutError(
                 f"Agent execution timed out after {self.run_timeout}s."
             )
@@ -335,15 +442,16 @@ class Agent:
         input_or_messages: str | Sequence[Message],
         **kwargs: Any,
     ) -> AsyncIterator[StreamChunk]:
-        """Stream model chunks across tool-calling turns until completion or max_iterations."""
+        """Stream model chunks across tool-calling turns until completion or termination limit."""
         loop = asyncio.get_running_loop()
-        run_deadline = loop.time() + self.run_timeout if self.run_timeout is not None else None
+        run_deadline = self._resolve_run_deadline()
 
         history, fallback_base, turn_messages = await self._await_with_run_deadline(
             self._init_run_history(input_or_messages), run_deadline
         )
         fallback_added: list[Message] = []
         iteration = 0
+        tool_executions = 0
 
         while iteration < self.max_iterations:
             iteration += 1
@@ -439,13 +547,17 @@ class Agent:
                 )
                 return
 
+            self._check_tool_execution_budget(tool_executions, tool_calls)
             tool_msgs = await self._await_with_run_deadline(
                 self._execute_tool_calls(tool_calls), run_deadline
             )
+            tool_executions += len(tool_msgs)
             history.extend(tool_msgs)
             turn_messages.extend(tool_msgs)
             fallback_added.extend(tool_msgs)
 
+        if self.raise_on_max_iterations:
+            raise MaxIterationsError(self.max_iterations)
         await self._await_with_run_deadline(
             persist_memory_turn(self.memory, turn_messages), run_deadline
         )
@@ -465,6 +577,9 @@ async def run_agent(
     model_timeout: float | None = None,
     tool_timeout: float | None = None,
     run_timeout: float | None = None,
+    max_tool_executions: int | None = None,
+    deadline: float | None = None,
+    raise_on_max_iterations: bool = False,
     **kwargs: Any,
 ) -> AgentResult:
     """Convenience helper to run an agent loop in a single asynchronous call."""
@@ -481,5 +596,8 @@ async def run_agent(
         model_timeout=model_timeout,
         tool_timeout=tool_timeout,
         run_timeout=run_timeout,
+        max_tool_executions=max_tool_executions,
+        deadline=deadline,
+        raise_on_max_iterations=raise_on_max_iterations,
     )
     return await agent.run(input_or_messages, **kwargs)
