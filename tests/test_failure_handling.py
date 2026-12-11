@@ -14,12 +14,15 @@ from slimstack import (
     Agent,
     AgentTimeoutError,
     ConversationBufferMemory,
+    ConversationBufferWindowMemory,
+    ConversationSummaryBufferMemory,
     MemoryOperationError,
     Model,
     ModelError,
     RetryPolicy,
     tool,
 )
+from slimstack.context import persist_memory_turn
 from slimstack.types import Message
 
 
@@ -283,3 +286,143 @@ async def test_deadline_without_run_timeout_message_is_clean() -> None:
             pass
     assert "Nones" not in str(exc_info.value)
     assert "deadline exceeded" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_astream_partial_parallel_tool_failures_isolated_and_recovered() -> None:
+    """Agent.astream() isolates raising, timing-out, and unknown tools while keeping ok results."""
+    @tool
+    async def good_tool(v: str) -> str:
+        return f"ok:{v}"
+
+    @tool
+    async def bad_tool() -> str:
+        raise RuntimeError("stream_boom")
+
+    @tool
+    async def slow_tool() -> str:
+        await asyncio.sleep(5)
+        return "never"
+
+    turn = 0
+    seen_histories: list[list[dict[str, Any]]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal turn
+        turn += 1
+        body = json.loads(req.content.decode("utf-8"))
+        seen_histories.append(body["messages"])
+        if turn == 1:
+            sse = (
+                'data: {"choices": [{"delta": {"tool_calls": ['
+                '{"index": 0, "id": "c_good", "function": {"name": "good_tool", "arguments": "{\\"v\\": \\"1\\"}"}},'
+                '{"index": 1, "id": "c_bad", "function": {"name": "bad_tool", "arguments": "{}"}},'
+                '{"index": 2, "id": "c_slow", "function": {"name": "slow_tool", "arguments": "{}"}},'
+                '{"index": 3, "id": "c_unk", "function": {"name": "missing", "arguments": "{}"}}'
+                ']}, "finish_reason": "tool_calls"}]}\n\n'
+                "data: [DONE]\n\n"
+            )
+            return httpx.Response(200, content=sse.encode(), headers={"Content-Type": "text/event-stream"})
+        sse2 = 'data: {"choices": [{"delta": {"content": "stream_recovered"}, "finish_reason": "stop"}]}\n\ndata: [DONE]\n\n'
+        return httpx.Response(200, content=sse2.encode(), headers={"Content-Type": "text/event-stream"})
+
+    mem = ConversationBufferMemory()
+    m = Model(model_name="gpt-4o", client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    agent = Agent(model=m, tools=[good_tool, bad_tool, slow_tool], memory=mem, tool_timeout=0.02)
+
+    chunks = [c async for c in agent.astream("Test stream partial")]
+    assert "".join(c.delta for c in chunks) == "stream_recovered"
+    tool_msgs = seen_histories[1][-4:]
+    assert [tm["tool_call_id"] for tm in tool_msgs] == ["c_good", "c_bad", "c_slow", "c_unk"]
+    assert tool_msgs[0]["content"] == "ok:1"
+    assert "stream_boom" in str(tool_msgs[1]["content"])
+    assert "timed out" in str(tool_msgs[2]["content"])
+    assert "not registered" in str(tool_msgs[3]["content"])
+    assert len(await mem.get_messages()) == 7
+
+
+@pytest.mark.asyncio
+async def test_persist_memory_turn_rollback_window_and_summary_buffer() -> None:
+    """Rollback restores both ConversationBufferWindowMemory (deque) and ConversationSummaryBufferMemory."""
+    # 1. ConversationBufferWindowMemory
+    class FailingWindowMemory(ConversationBufferWindowMemory):
+        def __init__(self, k: int) -> None:
+            super().__init__(k)
+            self.fail_on_assistant = False
+
+        async def add(self, message: Message) -> None:
+            if self.fail_on_assistant and message.role == "assistant":
+                raise OSError("window write error")
+            await super().add(message)
+
+    win_mem = FailingWindowMemory(k=2)
+    await win_mem.add(Message(role="user", content="u0"))
+    await win_mem.add(Message(role="assistant", content="a0"))
+    win_mem.fail_on_assistant = True
+
+    with pytest.raises(MemoryOperationError) as exc_win:
+        await persist_memory_turn(
+            win_mem,
+            [Message(role="user", content="u1"), Message(role="assistant", content="a1")],
+        )
+    assert exc_win.value.operation == "save"
+    assert [m.content for m in await win_mem.get()] == ["u0", "a0"]
+    assert win_mem._messages.maxlen == 2
+
+    # 2. ConversationSummaryBufferMemory (summarizer model fails on 2nd message)
+    calls = 0
+
+    def summary_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(200, json=_ok_json("initial summary"))
+        return httpx.Response(500, text="summarizer failed")
+
+    summary_model = Model(
+        model_name="gpt-4o",
+        client=httpx.AsyncClient(transport=httpx.MockTransport(summary_handler)),
+    )
+    sb_mem = ConversationSummaryBufferMemory(model=summary_model, max_token_limit=10)
+    await sb_mem.add(Message(role="user", content="seed message one"))
+    await sb_mem.add(Message(role="assistant", content="seed reply two"))
+    assert await sb_mem.get_summary() == "initial summary"
+    prev_msgs = [m.content for m in sb_mem._messages]
+
+    with pytest.raises(MemoryOperationError) as exc_sb:
+        await persist_memory_turn(
+            sb_mem,
+            [
+                Message(role="user", content="turn user msg"),
+                Message(role="assistant", content="very long assistant reply that triggers eviction"),
+            ],
+        )
+    assert exc_sb.value.operation == "save"
+    assert await sb_mem.get_summary() == "initial summary"
+    assert [m.content for m in sb_mem._messages] == prev_msgs
+
+
+@pytest.mark.asyncio
+async def test_persist_memory_turn_cancellation_rolls_back_and_propagates() -> None:
+    """Cancellation mid-persistence restores prior memory state and propagates CancelledError."""
+    class CancelOnSecondAddMemory(ConversationBufferMemory):
+        def __init__(self) -> None:
+            super().__init__()
+            self._arm = False
+
+        async def add(self, message: Message) -> None:
+            if self._arm and message.role == "assistant":
+                raise asyncio.CancelledError()
+            await super().add(message)
+
+    mem = CancelOnSecondAddMemory()
+    await mem.add(Message(role="user", content="kept_user"))
+    await mem.add(Message(role="assistant", content="kept_assistant"))
+    mem._arm = True
+
+    with pytest.raises(asyncio.CancelledError):
+        await persist_memory_turn(
+            mem,
+            [Message(role="user", content="rolled_back_user"), Message(role="assistant", content="cancel_here")],
+        )
+    assert [m.content for m in await mem.get_messages()] == ["kept_user", "kept_assistant"]

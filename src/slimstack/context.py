@@ -260,7 +260,7 @@ def merge_memory_history(
 
 
 async def persist_memory_turn(memory: Any, turn_messages: Sequence[Message]) -> None:
-    """Persist completed non-system turn messages to Memory, rolling back on failure."""
+    """Persist completed non-system turn messages to Memory, rolling back built-in state on failure."""
     if memory is None or not turn_messages:
         return
     stores_structured = hasattr(memory, "get_messages") or hasattr(memory, "get")
@@ -268,6 +268,14 @@ async def persist_memory_turn(memory: Any, turn_messages: Sequence[Message]) -> 
     has_summary = hasattr(memory, "_summary")
     prev_msgs = list(memory._messages) if has_msgs else None
     prev_summary = memory._summary if has_summary else None
+
+    def _rollback() -> None:
+        if has_msgs and prev_msgs is not None:
+            if hasattr(memory._messages, "clear") and hasattr(memory._messages, "extend"):
+                memory._messages.clear()
+                memory._messages.extend(prev_msgs)
+        if has_summary:
+            memory._summary = prev_summary
 
     try:
         for msg in turn_messages:
@@ -277,14 +285,10 @@ async def persist_memory_turn(memory: Any, turn_messages: Sequence[Message]) -> 
                 continue
             await memory.add(msg)
     except asyncio.CancelledError:
+        _rollback()
         raise
     except Exception as exc:
-        if has_msgs and prev_msgs is not None:
-            if hasattr(memory._messages, "clear") and hasattr(memory._messages, "extend"):
-                memory._messages.clear()
-                memory._messages.extend(prev_msgs)
-        if has_summary:
-            memory._summary = prev_summary
+        _rollback()
         raise MemoryOperationError(
             f"Failed to persist memory turn: {exc}", operation="save"
         ) from exc
