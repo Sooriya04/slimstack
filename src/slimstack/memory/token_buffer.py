@@ -4,8 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from slimstack.memory.summary_buffer import _estimate_tokens
-from slimstack.tokens import validate_token_count
+from slimstack.tokens import estimate_message_tokens, validate_token_count
 from slimstack.types.messages import Message
 
 
@@ -28,7 +27,7 @@ class ConversationTokenBufferMemory:
             raise TypeError("token_counter must be callable or None.")
 
         self._max_token_limit = max_token_limit
-        self._token_counter = token_counter or _estimate_tokens
+        self._token_counter = token_counter or estimate_message_tokens
         self._messages: list[Message] = []
 
     @property

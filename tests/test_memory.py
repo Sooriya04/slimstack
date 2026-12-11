@@ -224,9 +224,9 @@ async def test_summary_buffer_memory_lifecycle_eviction_and_errors() -> None:
         with pytest.raises(TypeError, match="summary must be a str"):
             ConversationSummaryBufferMemory(model, summary=123)  # type: ignore[arg-type]
 
-        # "user: aaaa" -> 3 tokens, "assistant: bbbb" -> 4 tokens
-        mem = ConversationSummaryBufferMemory(model, max_token_limit=7)
-        assert mem.max_token_limit == 7
+        # estimate_message_tokens: m1 ("user aaaa") -> 7, m2 ("assistant bbbb") -> 8
+        mem = ConversationSummaryBufferMemory(model, max_token_limit=15)
+        assert mem.max_token_limit == 15
         assert await mem.get_messages() == []
         assert await mem.get_summary() == ""
 
@@ -297,8 +297,8 @@ async def test_summary_buffer_memory_boundaries_and_copy_isolation() -> None:
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     model = Model(model="gpt-4o-mini", api_key="test-key", client=client)
     try:
-        # "user: hi" -> 8 chars -> (8 + 3) // 4 == 2 tokens
-        mem = ConversationSummaryBufferMemory(model, max_token_limit=2)
+        # estimate_message_tokens("user hi") -> 4 + 2 == 6 tokens
+        mem = ConversationSummaryBufferMemory(model, max_token_limit=6)
         m1 = Message(role="user", content="hi")
         await mem.add(m1)
         assert calls == 0
@@ -333,9 +333,9 @@ async def test_token_buffer_memory_eviction_order_clear_and_failures() -> None:
 
     assert slimstack.ConversationTokenBufferMemory is mem_pkg.ConversationTokenBufferMemory
 
-    # "user: aaaa" -> 3 tokens, "assistant: bbbb" -> 4 tokens
-    mem = ConversationTokenBufferMemory(max_token_limit=7)
-    assert mem.max_token_limit == 7
+    # estimate_message_tokens: m1 -> 7, m2 -> 8
+    mem = ConversationTokenBufferMemory(max_token_limit=15)
+    assert mem.max_token_limit == 15
     assert await mem.get() == []
 
     with pytest.raises(TypeError, match="Message"):
@@ -391,6 +391,66 @@ async def test_token_buffer_memory_eviction_order_clear_and_failures() -> None:
         await mem_bool_val.add(m1)
 
     # Exact single-message boundary is retained
-    mem_exact = ConversationTokenBufferMemory(max_token_limit=3)
-    await mem_exact.add(m1)  # 3 tokens == 3
+    mem_exact = ConversationTokenBufferMemory(max_token_limit=7)
+    await mem_exact.add(m1)  # 7 tokens == 7
     assert await mem_exact.get() == [m1]
+
+
+@pytest.mark.asyncio
+async def test_memory_counts_tool_calls_and_tool_call_id_tokens() -> None:
+    """Both token-bounded memories must account for tool_calls and tool_call_id."""
+    from slimstack.tokens import estimate_message_tokens
+    from slimstack.types.messages import ToolCall
+
+    plain = Message(role="user", content="hi")
+    with_tools = Message(
+        role="assistant",
+        content=None,
+        tool_calls=(
+            ToolCall(
+                id="call_abc",
+                name="search_docs",
+                arguments={"query": "slimstack token budget accounting", "limit": 10},
+            ),
+        ),
+    )
+    tool_resp = Message(role="tool", content="done", tool_call_id="call_abc_long_id")
+
+    # ConversationTokenBufferMemory evicts plain when with_tools pushes total over limit
+    tbuf_limit = estimate_message_tokens(with_tools)
+    assert tbuf_limit > estimate_message_tokens(plain)
+    tbuf = ConversationTokenBufferMemory(max_token_limit=tbuf_limit)
+    await tbuf.add(plain)
+    await tbuf.add(with_tools)
+    assert await tbuf.get() == [with_tools]
+
+    # ConversationSummaryBufferMemory evicts plain + summarizes when tool_calls/tool_call_id exceed limit
+    summary_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal summary_calls
+        summary_calls += 1
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"role": "assistant", "content": "sum"}}]},
+        )
+
+    model = Model(
+        model="gpt-4o-mini",
+        api_key="test-key",
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    try:
+        sbuf = ConversationSummaryBufferMemory(
+            model,
+            max_token_limit=estimate_message_tokens(tool_resp),
+        )
+        await sbuf.add(plain)
+        assert summary_calls == 0
+        await sbuf.add(tool_resp)
+        assert summary_calls == 1
+        msgs = await sbuf.get_messages()
+        assert msgs[0].role == "system"
+        assert msgs[1:] == [tool_resp]
+    finally:
+        await model.aclose()

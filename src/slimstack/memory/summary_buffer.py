@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from slimstack.models import Model
+from slimstack.tokens import estimate_message_tokens
 from slimstack.types.messages import Message
 
 _SYSTEM_PROMPT = (
@@ -10,11 +11,6 @@ _SYSTEM_PROMPT = (
     "into the existing summary while preserving key facts and context. "
     "Return only the updated summary."
 )
-
-
-def _estimate_tokens(message: Message) -> int:
-    text = f"{message.role}: {message.content or ''}"
-    return max(1, (len(text) + 3) // 4)
 
 
 class ConversationSummaryBufferMemory:
@@ -54,13 +50,13 @@ class ConversationSummaryBufferMemory:
             raise TypeError(f"message must be a Message, got {type(message).__name__}.")
 
         candidate = [*self._messages, message]
-        total_tokens = sum(_estimate_tokens(m) for m in candidate)
+        total_tokens = sum(estimate_message_tokens(m) for m in candidate)
         evicted: list[Message] = []
 
         while candidate and total_tokens > self._max_token_limit:
             oldest = candidate.pop(0)
             evicted.append(oldest)
-            total_tokens -= _estimate_tokens(oldest)
+            total_tokens -= estimate_message_tokens(oldest)
 
         new_summary = self._summary
         if evicted:
