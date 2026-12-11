@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable
 
 from slimstack.tokens import estimate_message_tokens, validate_token_count
@@ -28,7 +29,9 @@ class ConversationTokenBufferMemory:
 
         self._max_token_limit = max_token_limit
         self._token_counter = token_counter or estimate_message_tokens
-        self._messages: list[Message] = []
+        self._messages: deque[Message] = deque()
+        self._counts: deque[int] = deque()
+        self._total_tokens: int = 0
 
     @property
     def max_token_limit(self) -> int:
@@ -44,15 +47,13 @@ class ConversationTokenBufferMemory:
             raise TypeError(f"message must be a Message, got {type(message).__name__}.")
 
         new_tokens = self._count_tokens(message)
-        candidate = [*self._messages, message]
-        counts = [self._count_tokens(m) for m in self._messages] + [new_tokens]
-        total_tokens = sum(counts)
+        self._messages.append(message)
+        self._counts.append(new_tokens)
+        self._total_tokens += new_tokens
 
-        while candidate and total_tokens > self._max_token_limit:
-            candidate.pop(0)
-            total_tokens -= counts.pop(0)
-
-        self._messages = candidate
+        while self._messages and self._total_tokens > self._max_token_limit:
+            self._messages.popleft()
+            self._total_tokens -= self._counts.popleft()
 
     async def get(self) -> list[Message]:
         """Return a shallow copy of retained messages in insertion order."""
@@ -61,3 +62,5 @@ class ConversationTokenBufferMemory:
     async def clear(self) -> None:
         """Remove all messages from the buffer."""
         self._messages.clear()
+        self._counts.clear()
+        self._total_tokens = 0

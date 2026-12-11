@@ -454,3 +454,26 @@ async def test_memory_counts_tool_calls_and_tool_call_id_tokens() -> None:
         assert msgs[1:] == [tool_resp]
     finally:
         await model.aclose()
+
+
+@pytest.mark.asyncio
+async def test_token_buffer_memory_caches_token_counts() -> None:
+    """token_counter must be called once per added message, not recounted on retained items."""
+    calls = 0
+
+    def counting_fn(msg: Message) -> int:
+        nonlocal calls
+        calls += 1
+        return 4
+
+    mem = ConversationTokenBufferMemory(max_token_limit=10, token_counter=counting_fn)
+    for i in range(5):
+        await mem.add(Message(role="user", content=f"msg-{i}"))
+
+    assert calls == 5
+    assert [m.content for m in await mem.get()] == ["msg-3", "msg-4"]
+
+    await mem.clear()
+    await mem.add(Message(role="user", content="after-clear"))
+    assert calls == 6
+    assert [m.content for m in await mem.get()] == ["after-clear"]
