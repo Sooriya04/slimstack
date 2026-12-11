@@ -45,6 +45,14 @@ from slimstack.memory import (
     Relation,
 )
 from slimstack.models import Model, ModelError, ModelTimeoutError, RetryPolicy
+from slimstack.parsers import (
+    JsonParser,
+    OutputParseError,
+    OutputParser,
+    OutputParserError,
+    OutputValidationError,
+    StrParser,
+)
 from slimstack.retrieval import Retrieval, RetrievedChunk
 from slimstack.tokens import (
     ContextBudgetExceededError,
@@ -90,6 +98,7 @@ __all__ = [
     "ExecutionStatus",
     "InMemoryVectorStore",
     "IterationEvent",
+    "JsonParser",
     "KnowledgeGraphMemory",
     "LifecycleEvent",
     "LongTermMemory",
@@ -105,6 +114,10 @@ __all__ = [
     "ModelStartEvent",
     "ModelTimeoutError",
     "OpenAIEmbeddings",
+    "OutputParseError",
+    "OutputParser",
+    "OutputParserError",
+    "OutputValidationError",
     "PDFLoader",
     "RecursiveTextChunker",
     "Relation",
@@ -112,6 +125,7 @@ __all__ = [
     "RetrievedChunk",
     "RetryPolicy",
     "SearchResult",
+    "StrParser",
     "TerminationReason",
     "TextLoader",
     "TokenCounter",
