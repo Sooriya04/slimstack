@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import os
@@ -11,8 +12,22 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from slimstack._http import _AsyncHTTPClientMixin
+from slimstack._retry import _compute_retry_delay
 from slimstack.types.engine import ModelResponse, StreamChunk, ToolCallDelta, Usage
 from slimstack.types.messages import Message, ToolCall
+
+
+def _is_retryable_request_error(exc: httpx.RequestError) -> bool:
+    """Return True for transient transport, timeout, and protocol errors."""
+    return isinstance(
+        exc,
+        (
+            httpx.TimeoutException,
+            httpx.NetworkError,
+            httpx.RemoteProtocolError,
+            httpx.ProxyError,
+        ),
+    )
 
 
 class ModelError(Exception):
@@ -223,25 +238,49 @@ class Model(_AsyncHTTPClientMixin):
         if tools:
             payload["tools"] = tools
 
-        try:
-            response = await self._client.post(url, headers=headers, json=payload)
-        except httpx.RequestError as exc:
-            msg = self._sanitize(str(exc))
-            raise ModelError(f"Network error communicating with {self.base_url}: {msg}") from None
+        policy = self.retry_policy
+        max_attempts = policy.max_attempts if policy is not None else 1
 
-        if response.is_error:
-            detail = self._sanitize(response.text)
-            raise ModelError(
-                f"HTTP {response.status_code} error from {self.base_url}: {detail}",
-                status_code=response.status_code,
-            )
+        for attempt in range(max_attempts):
+            is_last_attempt = attempt == max_attempts - 1
+            try:
+                response = await self._client.post(url, headers=headers, json=payload)
+            except httpx.RequestError as exc:
+                msg = self._sanitize(str(exc))
+                err = ModelError(f"Network error communicating with {self.base_url}: {msg}")
+                if policy is None or is_last_attempt or not _is_retryable_request_error(exc):
+                    raise err from None
+                delay = _compute_retry_delay(policy, attempt)
+                await asyncio.sleep(delay)
+                continue
 
-        try:
-            data = response.json()
-        except Exception as exc:
-            raise ModelError(f"Failed to parse JSON response from {self.base_url}: {exc}") from None
+            if response.is_error:
+                status_code = response.status_code
+                retry_after = response.headers.get("Retry-After")
+                detail = self._sanitize(response.text)
+                await response.aclose()
+                err = ModelError(
+                    f"HTTP {status_code} error from {self.base_url}: {detail}",
+                    status_code=status_code,
+                )
+                if policy is None or is_last_attempt or status_code not in policy.retry_statuses:
+                    raise err
+                delay = _compute_retry_delay(policy, attempt, retry_after=retry_after)
+                await asyncio.sleep(delay)
+                continue
 
-        return self._parse_response(data)
+            try:
+                data = response.json()
+            except Exception as exc:
+                raise ModelError(
+                    f"Failed to parse JSON response from {self.base_url}: {exc}"
+                ) from None
+            finally:
+                await response.aclose()
+
+            return self._parse_response(data)
+
+        raise AssertionError("Unreachable")
 
     async def astream(
         self,

@@ -7,8 +7,10 @@ import random
 from collections.abc import Callable
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from typing import TYPE_CHECKING
 
-from slimstack.models import RetryPolicy
+if TYPE_CHECKING:
+    from slimstack.models import RetryPolicy
 
 
 def _compute_backoff(policy: RetryPolicy, retry_index: int) -> float:
