@@ -300,89 +300,133 @@ class Model(_AsyncHTTPClientMixin):
         if tools:
             payload["tools"] = tools
 
-        try:
-            async with self._client.stream("POST", url, headers=headers, json=payload) as response:
-                if response.is_error:
-                    error_body = await response.aread()
-                    detail = self._sanitize(error_body.decode(errors="replace"))
-                    raise ModelError(
-                        f"HTTP {response.status_code} streaming error from {self.base_url}: {detail}",
-                        status_code=response.status_code,
-                    )
+        policy = self.retry_policy
+        max_attempts = policy.max_attempts if policy is not None else 1
+        emitted_any = False
 
-                async for line in response.aiter_lines():
-                    line = line.strip()
-                    if not line or line.startswith(":"):
-                        continue
-                    if line.startswith("data:"):
-                        data_str = line[5:].strip()
-                    else:
-                        continue
+        for attempt in range(max_attempts):
+            is_last_attempt = attempt == max_attempts - 1
+            retry_delay: float | None = None
 
-                    if data_str == "[DONE]":
-                        break
-
-                    try:
-                        chunk_data = json.loads(data_str)
-                    except Exception:
-                        continue
-
-                    if not isinstance(chunk_data, dict):
-                        continue
-
-                    if "error" in chunk_data:
-                        err_val = chunk_data["error"]
-                        err_msg = (
-                            err_val.get("message", str(err_val))
-                            if isinstance(err_val, dict)
-                            else str(err_val)
+            try:
+                async with self._client.stream("POST", url, headers=headers, json=payload) as response:
+                    if response.is_error:
+                        status_code = response.status_code
+                        retry_after = response.headers.get("Retry-After")
+                        error_body = await response.aread()
+                        detail = self._sanitize(error_body.decode(errors="replace"))
+                        err = ModelError(
+                            f"HTTP {status_code} streaming error from {self.base_url}: {detail}",
+                            status_code=status_code,
                         )
-                        sanitized_msg = self._sanitize(err_msg)
-                        raise ModelError(f"Streaming error from {self.base_url}: {sanitized_msg}")
+                        if (
+                            policy is None
+                            or is_last_attempt
+                            or status_code not in policy.retry_statuses
+                        ):
+                            raise err
+                        retry_delay = _compute_retry_delay(
+                            policy, attempt, retry_after=retry_after
+                        )
+                    else:
+                        async for line in response.aiter_lines():
+                            line = line.strip()
+                            if not line or line.startswith(":"):
+                                continue
+                            if line.startswith("data:"):
+                                data_str = line[5:].strip()
+                            else:
+                                continue
 
-                    choices = chunk_data.get("choices", [])
-                    delta_content = ""
-                    delta_tool_calls: tuple[ToolCallDelta, ...] | None = None
-                    finish_reason = None
-                    if choices and isinstance(choices, list):
-                        first_choice = choices[0]
-                        if isinstance(first_choice, dict):
-                            delta = first_choice.get("delta", {})
-                            if isinstance(delta, dict):
-                                delta_content = delta.get("content") or ""
-                                raw_tcs = delta.get("tool_calls")
-                                if raw_tcs and isinstance(raw_tcs, list):
-                                    parsed_tcs: list[ToolCallDelta] = []
-                                    for item in raw_tcs:
-                                        if not isinstance(item, dict):
-                                            continue
-                                        idx = item.get("index", 0)
-                                        if isinstance(idx, bool) or not isinstance(idx, int) or idx < 0:
-                                            continue
-                                        fn = item.get("function")
-                                        fn_dict = fn if isinstance(fn, dict) else {}
-                                        parsed_tcs.append(
-                                            ToolCallDelta(
-                                                index=idx,
-                                                id=item.get("id") if isinstance(item.get("id"), str) else None,
-                                                name=fn_dict.get("name") if isinstance(fn_dict.get("name"), str) else None,
-                                                arguments_delta=fn_dict.get("arguments")
-                                                if isinstance(fn_dict.get("arguments"), str)
-                                                else None,
-                                            )
-                                        )
-                                    if parsed_tcs:
-                                        delta_tool_calls = tuple(parsed_tcs)
-                            finish_reason = first_choice.get("finish_reason")
+                            if data_str == "[DONE]":
+                                break
 
-                    chunk_usage = self._parse_usage(chunk_data.get("usage"))
+                            try:
+                                chunk_data = json.loads(data_str)
+                            except Exception:
+                                continue
 
-                    yield StreamChunk(
-                        delta=delta_content,
-                        tool_calls=delta_tool_calls,
-                        finish_reason=finish_reason,
-                        usage=chunk_usage,
-                    )
-        except httpx.RequestError as exc:
-            msg = self._sanitize(str(exc))
-            raise ModelError(f"Network error during streaming from {self.base_url}: {msg}") from None
+                            if not isinstance(chunk_data, dict):
+                                continue
+
+                            if "error" in chunk_data:
+                                err_val = chunk_data["error"]
+                                err_msg = (
+                                    err_val.get("message", str(err_val))
+                                    if isinstance(err_val, dict)
+                                    else str(err_val)
+                                )
+                                sanitized_msg = self._sanitize(err_msg)
+                                raise ModelError(
+                                    f"Streaming error from {self.base_url}: {sanitized_msg}"
+                                )
+
+                            choices = chunk_data.get("choices", [])
+                            delta_content = ""
+                            delta_tool_calls: tuple[ToolCallDelta, ...] | None = None
+                            finish_reason = None
+                            if choices and isinstance(choices, list):
+                                first_choice = choices[0]
+                                if isinstance(first_choice, dict):
+                                    delta = first_choice.get("delta", {})
+                                    if isinstance(delta, dict):
+                                        delta_content = delta.get("content") or ""
+                                        raw_tcs = delta.get("tool_calls")
+                                        if raw_tcs and isinstance(raw_tcs, list):
+                                            parsed_tcs: list[ToolCallDelta] = []
+                                            for item in raw_tcs:
+                                                if not isinstance(item, dict):
+                                                    continue
+                                                idx = item.get("index", 0)
+                                                if (
+                                                    isinstance(idx, bool)
+                                                    or not isinstance(idx, int)
+                                                    or idx < 0
+                                                ):
+                                                    continue
+                                                fn = item.get("function")
+                                                fn_dict = fn if isinstance(fn, dict) else {}
+                                                parsed_tcs.append(
+                                                    ToolCallDelta(
+                                                        index=idx,
+                                                        id=item.get("id")
+                                                        if isinstance(item.get("id"), str)
+                                                        else None,
+                                                        name=fn_dict.get("name")
+                                                        if isinstance(fn_dict.get("name"), str)
+                                                        else None,
+                                                        arguments_delta=fn_dict.get("arguments")
+                                                        if isinstance(
+                                                            fn_dict.get("arguments"), str
+                                                        )
+                                                        else None,
+                                                    )
+                                                )
+                                            if parsed_tcs:
+                                                delta_tool_calls = tuple(parsed_tcs)
+                                    finish_reason = first_choice.get("finish_reason")
+
+                            chunk_usage = self._parse_usage(chunk_data.get("usage"))
+
+                            emitted_any = True
+                            yield StreamChunk(
+                                delta=delta_content,
+                                tool_calls=delta_tool_calls,
+                                finish_reason=finish_reason,
+                                usage=chunk_usage,
+                            )
+                        return
+            except httpx.RequestError as exc:
+                msg = self._sanitize(str(exc))
+                err = ModelError(f"Network error during streaming from {self.base_url}: {msg}")
+                if (
+                    emitted_any
+                    or policy is None
+                    or is_last_attempt
+                    or not _is_retryable_request_error(exc)
+                ):
+                    raise err from None
+                retry_delay = _compute_retry_delay(policy, attempt)
+
+            if retry_delay is not None:
+                await asyncio.sleep(retry_delay)
