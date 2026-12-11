@@ -21,7 +21,7 @@ from slimstack.memory import (
     MemoryEntry,
     Relation,
 )
-from slimstack.models import Model, ModelError
+from slimstack.models import Model, ModelError, RetryPolicy
 from slimstack.retrieval import Retrieval, RetrievedChunk
 from slimstack.tokens import (
     ContextBudgetExceededError,
@@ -73,6 +73,7 @@ __all__ = [
     "Relation",
     "Retrieval",
     "RetrievedChunk",
+    "RetryPolicy",
     "SearchResult",
     "TextLoader",
     "TokenCounter",

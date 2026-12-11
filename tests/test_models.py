@@ -703,5 +703,90 @@ async def test_agenerate_and_astream_protect_model_and_messages_from_kwargs() ->
         await model.agenerate(msgs, messages=[{"role": "user", "content": "Hijacked"}])  # type: ignore[misc]
 
 
+def test_retry_policy_defaults_custom_and_immutability() -> None:
+    from pydantic import ValidationError
+
+    from slimstack import RetryPolicy
+
+    default_policy = RetryPolicy()
+    assert default_policy.max_attempts == 3
+    assert default_policy.initial_delay == 0.5
+    assert default_policy.max_delay == 30.0
+    assert default_policy.backoff_factor == 2.0
+    assert default_policy.jitter == 0.1
+    assert default_policy.retry_statuses == frozenset({408, 429, 500, 502, 503, 504})
+    assert default_policy.respect_retry_after is True
+
+    custom_policy = RetryPolicy(
+        max_attempts=5,
+        initial_delay=0.25,
+        max_delay=10.0,
+        backoff_factor=1.5,
+        jitter=0.0,
+        retry_statuses=[429, 503],  # type: ignore[arg-type]
+        respect_retry_after=False,
+    )
+    assert custom_policy.max_attempts == 5
+    assert custom_policy.initial_delay == 0.25
+    assert custom_policy.max_delay == 10.0
+    assert custom_policy.backoff_factor == 1.5
+    assert custom_policy.jitter == 0.0
+    assert custom_policy.retry_statuses == frozenset({429, 503})
+    assert custom_policy.respect_retry_after is False
+
+    # Frozen / immutable
+    with pytest.raises(ValidationError):
+        custom_policy.max_attempts = 10  # type: ignore[misc]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"max_attempts": 0},
+        {"max_attempts": -1},
+        {"max_attempts": True},
+        {"initial_delay": -0.1},
+        {"initial_delay": float("nan")},
+        {"initial_delay": True},
+        {"max_delay": -1.0},
+        {"max_delay": float("inf")},
+        {"initial_delay": 5.0, "max_delay": 2.0},
+        {"backoff_factor": 0.9},
+        {"backoff_factor": -2.0},
+        {"jitter": -0.01},
+        {"jitter": 1.01},
+        {"retry_statuses": [200]},
+        {"retry_statuses": [399]},
+        {"retry_statuses": [600]},
+        {"retry_statuses": [True]},
+        {"retry_statuses": "500"},
+        {"max_attempts": "not-an-int"},
+    ],
+)
+def test_retry_policy_validation_errors(kwargs: dict[str, Any]) -> None:
+    from pydantic import ValidationError
+
+    from slimstack import RetryPolicy
+
+    with pytest.raises(ValidationError):
+        RetryPolicy(**kwargs)
+
+
+def test_model_retry_policy_integration_and_backward_compatibility() -> None:
+    from slimstack import Model as PublicModel
+    from slimstack import RetryPolicy
+
+    client = _make_mock_client(lambda req: httpx.Response(200, json={}))
+    m_default = PublicModel(model_name="gpt-4o", client=client)
+    assert m_default.retry_policy is None
+
+    policy = RetryPolicy(max_attempts=4, initial_delay=0.2, max_delay=4.0)
+    m_with_policy = PublicModel(model_name="gpt-4o", client=client, retry_policy=policy)
+    assert m_with_policy.retry_policy is policy
+
+    with pytest.raises(TypeError, match="RetryPolicy"):
+        PublicModel(model_name="gpt-4o", client=client, retry_policy="invalid")  # type: ignore[arg-type]
+
+
 
 

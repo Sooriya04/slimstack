@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from typing import Any, AsyncIterator
 
 import httpx
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from slimstack._http import _AsyncHTTPClientMixin
 from slimstack.types.engine import ModelResponse, StreamChunk, ToolCallDelta, Usage
@@ -20,6 +21,65 @@ class ModelError(Exception):
     def __init__(self, message: str, status_code: int | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
+
+
+class RetryPolicy(BaseModel):
+    """Immutable retry configuration for transient Model request failures."""
+
+    model_config = ConfigDict(frozen=True)
+
+    max_attempts: int = Field(default=3, ge=1)
+    initial_delay: float = Field(default=0.5, ge=0.0)
+    max_delay: float = Field(default=30.0, ge=0.0)
+    backoff_factor: float = Field(default=2.0, ge=1.0)
+    jitter: float = Field(default=0.1, ge=0.0, le=1.0)
+    retry_statuses: frozenset[int] = Field(
+        default=frozenset({408, 429, 500, 502, 503, 504})
+    )
+    respect_retry_after: bool = True
+
+    @field_validator("max_attempts", mode="before")
+    @classmethod
+    def _reject_bool_int(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("max_attempts must be an integer, not bool.")
+        return value
+
+    @field_validator("initial_delay", "max_delay", "backoff_factor", "jitter", mode="before")
+    @classmethod
+    def _reject_bool_or_non_finite(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("Numeric retry field must not be a bool.")
+        if isinstance(value, (int, float)) and not math.isfinite(value):
+            raise ValueError("Numeric retry field must be finite.")
+        return value
+
+    @field_validator("retry_statuses", mode="before")
+    @classmethod
+    def _validate_retry_statuses_items(cls, value: Any) -> Any:
+        if isinstance(value, (str, bytes, bytearray)):
+            raise ValueError("retry_statuses must be a collection of HTTP status codes.")
+        if isinstance(value, (set, frozenset, list, tuple)):
+            for item in value:
+                if isinstance(item, bool):
+                    raise ValueError("retry_statuses items must be integers, not bool.")
+        return value
+
+    @field_validator("retry_statuses", mode="after")
+    @classmethod
+    def _validate_retry_statuses_range(cls, value: frozenset[int]) -> frozenset[int]:
+        for code in value:
+            if code < 400 or code > 599:
+                raise ValueError(
+                    f"retry_statuses must contain HTTP error codes in 400-599, got {code}."
+                )
+        return value
+
+    @model_validator(mode="after")
+    def _validate_delay_bounds(self) -> RetryPolicy:
+        if self.max_delay < self.initial_delay:
+            raise ValueError("max_delay must be greater than or equal to initial_delay.")
+        return self
 
 
 class Model(_AsyncHTTPClientMixin):
@@ -37,16 +97,20 @@ class Model(_AsyncHTTPClientMixin):
         api_key: str | None = None,
         client: httpx.AsyncClient | None = None,
         timeout: float | httpx.Timeout | None = 60.0,
+        retry_policy: RetryPolicy | None = None,
         *,
         model: str | None = None,
     ) -> None:
         resolved_name = model_name or model
         if not resolved_name:
             raise ValueError("A model name must be provided via 'model_name' or 'model'.")
+        if retry_policy is not None and not isinstance(retry_policy, RetryPolicy):
+            raise TypeError("retry_policy must be a RetryPolicy instance or None.")
         self.model_name = resolved_name
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key if api_key is not None else os.environ.get("OPENAI_API_KEY")
         self.timeout = timeout
+        self.retry_policy = retry_policy
         self._is_external_client = client is not None
         self._client = client or httpx.AsyncClient(timeout=timeout)
 
