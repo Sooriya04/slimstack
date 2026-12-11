@@ -58,6 +58,27 @@ def test_pdf_loader_independent_of_text_loader() -> None:
     assert not isinstance(loader, TextLoader)
 
 
+def test_pdf_loader_missing_pypdf_raises_clear_import_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import builtins
+    import sys
+    from typing import Any
+
+    real_import = builtins.__import__
+
+    def fake_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "pypdf" or name.startswith("pypdf."):
+            raise ImportError("No module named 'pypdf'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.delitem(sys.modules, "pypdf", raising=False)
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+
+    with pytest.raises(ImportError, match=r"slimstack\[pdf\]"):
+        PDFLoader()
+
+
 def test_pdf_loader_public_imports() -> None:
     from slimstack import PDFLoader as RootPDFLoader
     from slimstack.loaders import PDFLoader as PackagePDFLoader

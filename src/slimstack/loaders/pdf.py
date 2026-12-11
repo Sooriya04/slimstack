@@ -4,12 +4,24 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from pathlib import Path
-
-import pypdf
-from pypdf.errors import PdfReadError, PyPdfError
+from typing import TYPE_CHECKING, Any
 
 from slimstack.loaders._utils import validate_file, validate_max_bytes
 from slimstack.types.documents import Document
+
+if TYPE_CHECKING:
+    import pypdf
+
+
+def _import_pypdf() -> Any:
+    try:
+        import pypdf
+
+        return pypdf
+    except ImportError as exc:
+        raise ImportError(
+            "pypdf is required for PDFLoader. Install with: pip install slimstack[pdf]"
+        ) from exc
 
 
 class PDFLoader:
@@ -20,12 +32,16 @@ class PDFLoader:
         password: str | None = None,
         max_bytes: int | None = None,
     ) -> None:
+        _import_pypdf()
         validate_max_bytes(max_bytes)
         self.password = password
         self.max_bytes = max_bytes
 
     def _open_pdf(self, path: Path) -> pypdf.PdfReader:
         """Safely open, validate, and decrypt a PDF file."""
+        pypdf = _import_pypdf()
+        from pypdf.errors import PdfReadError, PyPdfError
+
         try:
             reader = pypdf.PdfReader(path)
         except (PdfReadError, PyPdfError, ValueError) as exc:
