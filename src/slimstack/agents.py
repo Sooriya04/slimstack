@@ -37,6 +37,8 @@ from slimstack.events import (
     _resolve_callbacks,
 )
 from slimstack.models import Model, ModelTimeoutError
+from slimstack.parsers.base import OutputParser
+from slimstack.parsers.config import OutputConfig, resolve_output_config
 from slimstack.tokens import ContextBudgetExceededError, TokenCounter
 from slimstack.tools.decorators import Tool
 from slimstack.tools.registry import ToolRegistry
@@ -135,6 +137,9 @@ class Agent:
         deadline: float | None = None,
         raise_on_max_iterations: bool = False,
         callbacks: Sequence[CallbackLike] | None = None,
+        output_config: OutputConfig | None = None,
+        output_type: type[BaseModel] | None = None,
+        parser: OutputParser[Any] | None = None,
     ) -> None:
         self.model = model
         if isinstance(tools, ToolRegistry):
@@ -196,6 +201,11 @@ class Agent:
         self.deadline = float(deadline) if deadline is not None else None
         self.raise_on_max_iterations = bool(raise_on_max_iterations)
         self.callbacks = _resolve_callbacks(callbacks)
+        self.output_config = resolve_output_config(
+            output_config=output_config,
+            output_type=output_type,
+            parser=parser,
+        )
 
     @property
     def available_input_tokens(self) -> int | None:
@@ -371,6 +381,14 @@ class Agent:
                 requested=len(tool_calls),
             )
 
+    def _build_model_kwargs(self, kwargs: dict[str, Any]) -> dict[str, Any]:
+        if "response_format" in kwargs or self.output_config is None:
+            return kwargs
+        rf = self.output_config.to_response_format()
+        if rf is None:
+            return kwargs
+        return {**kwargs, "response_format": rf}
+
     def _scoped_callbacks(
         self, callbacks: Sequence[CallbackLike] | None
     ) -> tuple[Callable[[Any], Any], ...]:
@@ -453,10 +471,11 @@ class Agent:
                         stream=False,
                     )
                 )
+                model_kwargs = self._build_model_kwargs(kwargs)
                 coro = self.model.agenerate(
                     request_history,
                     tools=tool_schemas,
-                    **kwargs,
+                    **model_kwargs,
                 )
                 if self.model_timeout is not None:
                     try:
@@ -606,7 +625,8 @@ class Agent:
                         stream=True,
                     )
                 )
-                stream = self.model.astream(request_history, tools=tool_schemas, **kwargs)
+                stream_kwargs = self._build_model_kwargs(kwargs)
+                stream = self.model.astream(request_history, tools=tool_schemas, **stream_kwargs)
                 try:
                     while True:
                         run_rem = run_deadline - loop.time() if run_deadline is not None else None
@@ -741,6 +761,9 @@ async def run_agent(
     deadline: float | None = None,
     raise_on_max_iterations: bool = False,
     callbacks: Sequence[CallbackLike] | None = None,
+    output_config: OutputConfig | None = None,
+    output_type: type[BaseModel] | None = None,
+    parser: OutputParser[Any] | None = None,
     **kwargs: Any,
 ) -> AgentResult:
     """Convenience helper to run an agent loop in a single asynchronous call."""
@@ -761,5 +784,8 @@ async def run_agent(
         deadline=deadline,
         raise_on_max_iterations=raise_on_max_iterations,
         callbacks=callbacks,
+        output_config=output_config,
+        output_type=output_type,
+        parser=parser,
     )
     return await agent.run(input_or_messages, **kwargs)

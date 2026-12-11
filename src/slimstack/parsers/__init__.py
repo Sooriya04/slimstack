@@ -6,6 +6,7 @@ from slimstack.parsers.base import (
     OutputParserError,
     OutputValidationError,
 )
+from slimstack.parsers.config import OutputConfig, OutputMode, resolve_output_config
 from slimstack.parsers.csv import CsvParser
 from slimstack.parsers.json import JsonParser
 from slimstack.parsers.list import ListParser
@@ -23,6 +24,8 @@ __all__ = [
     "ListParser",
     "MarkdownParser",
     "NumberParser",
+    "OutputConfig",
+    "OutputMode",
     "OutputParseError",
     "OutputParser",
     "OutputParserError",
@@ -30,4 +33,5 @@ __all__ = [
     "PydanticParser",
     "StrParser",
     "XmlParser",
+    "resolve_output_config",
 ]
