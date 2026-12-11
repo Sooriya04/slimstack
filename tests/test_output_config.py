@@ -55,11 +55,13 @@ def test_output_config_defaults_immutability_and_modes() -> None:
     )
     assert cfg_schema.resolve_mode() == "json_schema"
     rf = cfg_schema.to_response_format()
+    expected_schema = _UserProfile.model_json_schema()
+    expected_schema["additionalProperties"] = False
     assert rf == {
         "type": "json_schema",
         "json_schema": {
             "name": "CustomProfile",
-            "schema": _UserProfile.model_json_schema(),
+            "schema": expected_schema,
             "strict": True,
         },
     }
@@ -140,3 +142,22 @@ async def test_agent_sends_response_format_and_preserves_explicit_passthrough() 
     custom_rf = {"type": "json_object"}
     await agent.run("Custom", response_format=custom_rf)
     assert payloads[2]["response_format"] == custom_rf
+
+
+def test_strict_mode_sets_additional_properties_false() -> None:
+    class _Nested(BaseModel):
+        tag: str
+
+    class _Outer(BaseModel):
+        name: str
+        nested: _Nested
+
+    strict_rf = OutputConfig(output_type=_Outer, mode="json_schema", strict=True).to_response_format()
+    assert strict_rf is not None
+    schema = strict_rf["json_schema"]["schema"]
+    assert schema["additionalProperties"] is False
+    assert schema["$defs"]["_Nested"]["additionalProperties"] is False
+
+    non_strict_rf = OutputConfig(output_type=_Outer, mode="json_schema", strict=False).to_response_format()
+    assert non_strict_rf is not None
+    assert "additionalProperties" not in non_strict_rf["json_schema"]["schema"]

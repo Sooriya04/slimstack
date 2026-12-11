@@ -100,14 +100,29 @@ class OutputConfig(BaseModel):
         if effective_mode == "json":
             return {"type": "json_object"}
         assert self.output_type is not None
+        schema = self.output_type.model_json_schema()
+        if self.strict:
+            _enforce_strict_schema(schema)
         return {
             "type": "json_schema",
             "json_schema": {
                 "name": self.schema_name or self.output_type.__name__,
-                "schema": self.output_type.model_json_schema(),
+                "schema": schema,
                 "strict": self.strict,
             },
         }
+
+
+def _enforce_strict_schema(node: Any) -> None:
+    """Recursively set ``additionalProperties: False`` on object nodes for OpenAI strict mode."""
+    if isinstance(node, dict):
+        if node.get("type") == "object":
+            node["additionalProperties"] = False
+        for value in node.values():
+            _enforce_strict_schema(value)
+    elif isinstance(node, list):
+        for item in node:
+            _enforce_strict_schema(item)
 
 
 def resolve_output_config(
