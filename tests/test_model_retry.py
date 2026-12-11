@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
@@ -412,3 +413,64 @@ async def test_agent_run_benefits_from_model_retry_without_reexecuting_tools(
 
     stored = await memory.get_messages()
     assert [m.role for m in stored] == ["user", "assistant", "tool", "assistant"]
+
+
+@pytest.mark.asyncio
+async def test_agenerate_non_transient_request_error_and_response_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    # Non-transient RequestError (UnsupportedProtocol) is not retried
+    attempts = 0
+
+    def bad_proto(req: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        raise httpx.UnsupportedProtocol("unsupported scheme")
+
+    policy = RetryPolicy(max_attempts=3, initial_delay=0.1, max_delay=1.0, jitter=0.0)
+    m1 = Model(
+        model_name="gpt-4o",
+        client=httpx.AsyncClient(transport=httpx.MockTransport(bad_proto)),
+        retry_policy=policy,
+    )
+    with pytest.raises(ModelError, match="Network error communicating with"):
+        await m1.agenerate([Message(role="user", content="hi")])
+    assert attempts == 1
+    assert sleeps == []
+
+    # Failed 503 response is closed before retrying
+    closed_flags: list[bool] = []
+    attempt_num = 0
+
+    class TrackedStream(httpx.AsyncByteStream):
+        def __init__(self, body: bytes) -> None:
+            self._body = body
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield self._body
+
+        async def aclose(self) -> None:
+            closed_flags.append(True)
+
+    def tracked_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal attempt_num
+        attempt_num += 1
+        if attempt_num == 1:
+            return httpx.Response(503, stream=TrackedStream(b"busy"))
+        return httpx.Response(200, stream=TrackedStream(json.dumps(_ok_payload("ok")).encode()))
+
+    m2 = Model(
+        model_name="gpt-4o",
+        client=httpx.AsyncClient(transport=httpx.MockTransport(tracked_handler)),
+        retry_policy=policy,
+    )
+    res = await m2.agenerate([Message(role="user", content="hi")])
+    assert res.message.content == "ok"
+    assert closed_flags == [True, True]

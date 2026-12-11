@@ -391,3 +391,87 @@ async def test_astream_cancellation_connect_backoff_and_active_stream(
         await t3
     assert stream_closed is True
     assert active_attempts == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [400, 401, 403, 422])
+async def test_astream_permanent_http_errors_not_retried(
+    status_code: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    attempts = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(status_code, text="permanent")
+
+    policy = RetryPolicy(max_attempts=3, initial_delay=0.1, max_delay=1.0, jitter=0.0)
+    m = Model(
+        model_name="gpt-4o",
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        retry_policy=policy,
+    )
+    with pytest.raises(ModelError) as exc_info:
+        async for _ in m.astream([Message(role="user", content="hi")]):
+            pass
+    assert exc_info.value.status_code == status_code
+    assert attempts == 1
+    assert sleeps == []
+
+
+@pytest.mark.asyncio
+async def test_astream_pre_chunk_sse_error_and_non_transient_request_error_not_retried(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    policy = RetryPolicy(max_attempts=3, initial_delay=0.1, max_delay=1.0, jitter=0.0)
+
+    # Pre-chunk SSE error event is not retried
+    sse_attempts = 0
+
+    def sse_err_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal sse_attempts
+        sse_attempts += 1
+        return httpx.Response(200, content=_sse_bytes([{"error": {"message": "bad request"}}]))
+
+    m1 = Model(
+        model_name="gpt-4o",
+        client=httpx.AsyncClient(transport=httpx.MockTransport(sse_err_handler)),
+        retry_policy=policy,
+    )
+    with pytest.raises(ModelError, match="bad request"):
+        async for _ in m1.astream([Message(role="user", content="hi")]):
+            pass
+    assert sse_attempts == 1
+    assert sleeps == []
+
+    # Non-transient RequestError (UnsupportedProtocol) is not retried
+    proto_attempts = 0
+
+    def proto_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal proto_attempts
+        proto_attempts += 1
+        raise httpx.UnsupportedProtocol("bad scheme")
+
+    m2 = Model(
+        model_name="gpt-4o",
+        client=httpx.AsyncClient(transport=httpx.MockTransport(proto_handler)),
+        retry_policy=policy,
+    )
+    with pytest.raises(ModelError, match="Network error during streaming"):
+        async for _ in m2.astream([Message(role="user", content="hi")]):
+            pass
+    assert proto_attempts == 1
+    assert sleeps == []
