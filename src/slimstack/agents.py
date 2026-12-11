@@ -6,6 +6,8 @@ import asyncio
 import inspect
 import json
 import math
+import time
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Sequence
 from typing import Any, Callable, Literal
 
@@ -22,6 +24,7 @@ from slimstack.context import (
 from slimstack.events import (
     AgentEndEvent,
     AgentStartEvent,
+    ExecutionStatus,
     IterationEvent,
     ModelEndEvent,
     ModelStartEvent,
@@ -34,7 +37,7 @@ from slimstack.models import Model, ModelTimeoutError
 from slimstack.tokens import ContextBudgetExceededError, TokenCounter
 from slimstack.tools.decorators import Tool
 from slimstack.tools.registry import ToolRegistry
-from slimstack.types.engine import ModelResponse, StreamChunk
+from slimstack.types.engine import ModelResponse, StreamChunk, Usage
 from slimstack.types.messages import Message, ToolCall
 
 
@@ -287,35 +290,43 @@ class Agent:
         tool_calls: Sequence[ToolCall],
         *,
         iteration: int = 1,
+        run_id: str = "",
     ) -> list[Message]:
         """Execute tool calls concurrently, emitting tool lifecycle events and preserving order."""
 
         async def _execute_one(tc: ToolCall) -> Message:
             _emit_event(
                 ToolStartEvent(
+                    run_id=run_id,
                     tool_name=tc.name,
                     tool_call_id=tc.id,
                     iteration=iteration,
                     arguments=dict(tc.arguments),
                 )
             )
+            t0 = time.perf_counter()
             result = await self.tools.aexecute(tc, timeout=self.tool_timeout)
+            duration_ms = (time.perf_counter() - t0) * 1000.0
             if result.success:
                 _emit_event(
                     ToolEndEvent(
+                        run_id=run_id,
                         tool_name=tc.name,
                         tool_call_id=tc.id,
                         iteration=iteration,
                         result=result.content,
+                        duration_ms=duration_ms,
                     )
                 )
             else:
                 _emit_event(
                     ToolErrorEvent(
+                        run_id=run_id,
                         tool_name=tc.name,
                         tool_call_id=tc.id,
                         iteration=iteration,
                         error=result.error or result.content,
+                        duration_ms=duration_ms,
                     )
                 )
             return result.to_message()
@@ -383,10 +394,16 @@ class Agent:
         input_or_messages: str | Sequence[Message],
         **kwargs: Any,
     ) -> AgentResult:
+        run_id = uuid.uuid4().hex
         _emit_event(
-            AgentStartEvent(model=self.model.model_name, max_iterations=self.max_iterations)
+            AgentStartEvent(
+                run_id=run_id,
+                model=self.model.model_name,
+                max_iterations=self.max_iterations,
+            )
         )
         iteration = 0
+        status: ExecutionStatus = "failed"
         try:
             history, fallback_base, turn_messages = await self._init_run_history(
                 input_or_messages
@@ -398,7 +415,7 @@ class Agent:
 
             while iteration < self.max_iterations:
                 iteration += 1
-                _emit_event(IterationEvent(iteration=iteration))
+                _emit_event(IterationEvent(run_id=run_id, iteration=iteration))
                 tool_schemas = self.tools.get_schemas() if len(self.tools) > 0 else None
                 request_history = self._prepare_context(
                     history,
@@ -408,6 +425,7 @@ class Agent:
 
                 _emit_event(
                     ModelStartEvent(
+                        run_id=run_id,
                         model=self.model.model_name,
                         iteration=iteration,
                         message_count=len(request_history),
@@ -430,9 +448,11 @@ class Agent:
                     last_response = await coro
                 _emit_event(
                     ModelEndEvent(
+                        run_id=run_id,
                         model=self.model.model_name,
                         iteration=iteration,
                         stream=False,
+                        usage=last_response.usage,
                     )
                 )
                 history.append(last_response.message)
@@ -442,6 +462,7 @@ class Agent:
                 # If model returned no tool calls, generation is complete
                 if not last_response.message.tool_calls:
                     await persist_memory_turn(self.memory, turn_messages)
+                    status = "completed"
                     return AgentResult(
                         response=last_response,
                         messages=tuple(history),
@@ -456,7 +477,9 @@ class Agent:
                 )
                 # Execute all requested tool calls concurrently, preserving order
                 tool_msgs = await self._execute_tool_calls(
-                    last_response.message.tool_calls, iteration=iteration
+                    last_response.message.tool_calls,
+                    iteration=iteration,
+                    run_id=run_id,
                 )
                 tool_executions += len(tool_msgs)
                 history.extend(tool_msgs)
@@ -468,6 +491,7 @@ class Agent:
             if self.raise_on_max_iterations:
                 raise MaxIterationsError(self.max_iterations)
             await persist_memory_turn(self.memory, turn_messages)
+            status = "completed"
             return AgentResult(
                 response=last_response,
                 messages=tuple(history),
@@ -476,8 +500,11 @@ class Agent:
                 termination_reason="max_iterations",
                 tool_executions=tool_executions,
             )
+        except asyncio.CancelledError:
+            status = "cancelled"
+            raise
         finally:
-            _emit_event(AgentEndEvent(iterations=iteration))
+            _emit_event(AgentEndEvent(run_id=run_id, iterations=iteration, status=status))
 
     def _deadline_timeout_message(self) -> str:
         if self.run_timeout is not None and self.deadline is None:
@@ -509,11 +536,17 @@ class Agent:
         """Stream model chunks across tool-calling turns until completion or termination limit."""
         loop = asyncio.get_running_loop()
         run_deadline = self._resolve_run_deadline()
+        run_id = uuid.uuid4().hex
 
         _emit_event(
-            AgentStartEvent(model=self.model.model_name, max_iterations=self.max_iterations)
+            AgentStartEvent(
+                run_id=run_id,
+                model=self.model.model_name,
+                max_iterations=self.max_iterations,
+            )
         )
         iteration = 0
+        status: ExecutionStatus = "failed"
         try:
             history, fallback_base, turn_messages = await self._await_with_run_deadline(
                 self._init_run_history(input_or_messages), run_deadline
@@ -523,7 +556,7 @@ class Agent:
 
             while iteration < self.max_iterations:
                 iteration += 1
-                _emit_event(IterationEvent(iteration=iteration))
+                _emit_event(IterationEvent(run_id=run_id, iteration=iteration))
                 tool_schemas = self.tools.get_schemas() if len(self.tools) > 0 else None
                 request_history = self._prepare_context(
                     history,
@@ -533,12 +566,14 @@ class Agent:
 
                 text_parts: list[str] = []
                 tc_accum: dict[int, dict[str, Any]] = {}
+                last_usage: Usage | None = None
 
                 model_deadline = (
                     loop.time() + self.model_timeout if self.model_timeout is not None else None
                 )
                 _emit_event(
                     ModelStartEvent(
+                        run_id=run_id,
                         model=self.model.model_name,
                         iteration=iteration,
                         message_count=len(request_history),
@@ -590,6 +625,8 @@ class Agent:
                                 f"Agent model stream timed out after {self.model_timeout}s."
                             ) from None
 
+                        if chunk.usage is not None:
+                            last_usage = chunk.usage
                         if chunk.delta:
                             text_parts.append(chunk.delta)
                         if chunk.tool_calls:
@@ -608,9 +645,11 @@ class Agent:
                     await stream.aclose()
                 _emit_event(
                     ModelEndEvent(
+                        run_id=run_id,
                         model=self.model.model_name,
                         iteration=iteration,
                         stream=True,
+                        usage=last_usage,
                     )
                 )
 
@@ -627,11 +666,13 @@ class Agent:
                     await self._await_with_run_deadline(
                         persist_memory_turn(self.memory, turn_messages), run_deadline
                     )
+                    status = "completed"
                     return
 
                 self._check_tool_execution_budget(tool_executions, tool_calls)
                 tool_msgs = await self._await_with_run_deadline(
-                    self._execute_tool_calls(tool_calls, iteration=iteration), run_deadline
+                    self._execute_tool_calls(tool_calls, iteration=iteration, run_id=run_id),
+                    run_deadline,
                 )
                 tool_executions += len(tool_msgs)
                 history.extend(tool_msgs)
@@ -643,8 +684,12 @@ class Agent:
             await self._await_with_run_deadline(
                 persist_memory_turn(self.memory, turn_messages), run_deadline
             )
+            status = "completed"
+        except (asyncio.CancelledError, GeneratorExit):
+            status = "cancelled"
+            raise
         finally:
-            _emit_event(AgentEndEvent(iterations=iteration))
+            _emit_event(AgentEndEvent(run_id=run_id, iterations=iteration, status=status))
 
 
 async def run_agent(

@@ -17,6 +17,7 @@ from slimstack.context import MemoryOperationError
 from slimstack.events import (
     AgentEndEvent,
     AgentStartEvent,
+    ExecutionStatus,
     IterationEvent,
     LifecycleEvent,
     ModelEndEvent,
@@ -84,6 +85,7 @@ __all__ = [
     "EmbeddingError",
     "Entity",
     "EntityMemory",
+    "ExecutionStatus",
     "InMemoryVectorStore",
     "IterationEvent",
     "KnowledgeGraphMemory",

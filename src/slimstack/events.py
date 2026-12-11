@@ -6,7 +6,11 @@ from collections.abc import Callable
 from contextvars import ContextVar
 from typing import Any, Literal, Union
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
+
+from slimstack.types.engine import Usage
+
+ExecutionStatus = Literal["completed", "failed", "cancelled"]
 
 
 class AgentStartEvent(BaseModel):
@@ -15,6 +19,7 @@ class AgentStartEvent(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     event: Literal["on_agent_start"] = "on_agent_start"
+    run_id: str = ""
     model: str
     max_iterations: int
 
@@ -25,7 +30,9 @@ class AgentEndEvent(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     event: Literal["on_agent_end"] = "on_agent_end"
+    run_id: str = ""
     iterations: int
+    status: ExecutionStatus = "completed"
 
 
 class IterationEvent(BaseModel):
@@ -34,6 +41,7 @@ class IterationEvent(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     event: Literal["on_iteration"] = "on_iteration"
+    run_id: str = ""
     iteration: int
 
 
@@ -43,6 +51,7 @@ class ModelStartEvent(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     event: Literal["on_model_start"] = "on_model_start"
+    run_id: str = ""
     model: str
     iteration: int
     message_count: int
@@ -55,9 +64,11 @@ class ModelEndEvent(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     event: Literal["on_model_end"] = "on_model_end"
+    run_id: str = ""
     model: str
     iteration: int
     stream: bool
+    usage: Usage | None = None
 
 
 class ToolStartEvent(BaseModel):
@@ -66,6 +77,7 @@ class ToolStartEvent(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     event: Literal["on_tool_start"] = "on_tool_start"
+    run_id: str = ""
     tool_name: str
     tool_call_id: str
     iteration: int
@@ -78,10 +90,12 @@ class ToolEndEvent(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     event: Literal["on_tool_end"] = "on_tool_end"
+    run_id: str = ""
     tool_name: str
     tool_call_id: str
     iteration: int
     result: str
+    duration_ms: float = Field(default=0.0, ge=0.0)
 
 
 class ToolErrorEvent(BaseModel):
@@ -90,10 +104,12 @@ class ToolErrorEvent(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     event: Literal["on_tool_error"] = "on_tool_error"
+    run_id: str = ""
     tool_name: str
     tool_call_id: str
     iteration: int
     error: str
+    duration_ms: float = Field(default=0.0, ge=0.0)
 
 
 LifecycleEvent = Union[
