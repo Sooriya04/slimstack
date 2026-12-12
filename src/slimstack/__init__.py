@@ -31,6 +31,13 @@ from slimstack.events import (
 from slimstack.chunkers import Chunker, MarkdownChunker, RecursiveTextChunker
 from slimstack.context import reduce_context
 from slimstack.embeddings import Embedder, EmbeddingError, OpenAIEmbeddings
+from slimstack.hitl import (
+    ApprovalDecision,
+    ApprovalPolicy,
+    ApprovalRequest,
+    ApprovalResponse,
+    PendingToolCall,
+)
 from slimstack.loaders import MarkdownLoader, PDFLoader, TextLoader
 from slimstack.memory import (
     ConversationBufferMemory,
@@ -92,6 +99,10 @@ __all__ = [
     "AgentStartEvent",
     "AgentTerminationError",
     "AgentTimeoutError",
+    "ApprovalDecision",
+    "ApprovalPolicy",
+    "ApprovalRequest",
+    "ApprovalResponse",
     "BooleanParser",
     "CallbackHandler",
     "Chunk",
@@ -139,6 +150,7 @@ __all__ = [
     "OutputParserError",
     "OutputValidationError",
     "PDFLoader",
+    "PendingToolCall",
     "PydanticParser",
     "RecursiveTextChunker",
     "Relation",
