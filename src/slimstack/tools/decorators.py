@@ -81,13 +81,18 @@ class Tool:
         func: Callable[..., Any],
         name: str | None = None,
         description: str | None = None,
+        *,
+        requires_approval: bool = False,
     ) -> None:
         if not callable(func):
             raise ToolError(f"Expected a callable, got {type(func).__name__}")
+        if not isinstance(requires_approval, bool):
+            raise TypeError("requires_approval must be a bool.")
 
         functools.update_wrapper(self, func)
         self.func = func
         self.__wrapped__ = func
+        self.requires_approval: bool = requires_approval
         if name:
             self.name = name
         elif hasattr(func, "__name__"):
@@ -237,12 +242,23 @@ def tool(
     *,
     name: str | None = None,
     description: str | None = None,
+    requires_approval: bool = False,
 ) -> Any:
     """Decorator to mark a function as a Tool with automatic schema reflection."""
     if func is not None:
-        return Tool(func, name=name, description=description)
+        return Tool(
+            func,
+            name=name,
+            description=description,
+            requires_approval=requires_approval,
+        )
 
     def decorator(fn: Callable[..., Any]) -> Tool:
-        return Tool(fn, name=name, description=description)
+        return Tool(
+            fn,
+            name=name,
+            description=description,
+            requires_approval=requires_approval,
+        )
 
     return decorator
