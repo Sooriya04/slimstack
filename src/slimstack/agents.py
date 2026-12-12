@@ -37,6 +37,12 @@ from slimstack.events import (
     _callback_handlers,
     _resolve_callbacks,
 )
+from slimstack.hitl import (
+    ApprovalPolicy,
+    ApprovalRequest,
+    ApprovalResponse,
+    PendingToolCall,
+)
 from slimstack.models import Model, ModelTimeoutError
 from slimstack.parsers.base import OutputParser, OutputParserError
 from slimstack.parsers.config import OutputConfig, resolve_output_config
@@ -52,6 +58,7 @@ TerminationReason = Literal[
     "max_iterations",
     "max_tool_executions",
     "deadline_exceeded",
+    "awaiting_approval",
 ]
 
 
@@ -107,6 +114,12 @@ class AgentResult(BaseModel):
     tool_executions: int = 0
     parsed_output: Any = None
     output_corrections: int = 0
+    pending_approval: ApprovalRequest | None = None
+
+    @property
+    def awaiting_approval(self) -> bool:
+        """Whether execution paused awaiting tool-call approval."""
+        return self.termination_reason == "awaiting_approval"
 
     @property
     def message(self) -> Message:
@@ -143,6 +156,7 @@ class Agent:
         output_config: OutputConfig | None = None,
         output_type: type[BaseModel] | None = None,
         parser: OutputParser[Any] | None = None,
+        approval_policy: ApprovalPolicy | None = None,
     ) -> None:
         self.model = model
         if isinstance(tools, ToolRegistry):
@@ -209,6 +223,9 @@ class Agent:
             output_type=output_type,
             parser=parser,
         )
+        if approval_policy is not None and not isinstance(approval_policy, ApprovalPolicy):
+            raise TypeError("approval_policy must implement ApprovalPolicy or be None.")
+        self.approval_policy = approval_policy
 
     @property
     def available_input_tokens(self) -> int | None:
@@ -302,6 +319,78 @@ class Agent:
                 )
             )
         return tuple(calls)
+
+    async def _evaluate_approval(
+        self,
+        tool_calls: Sequence[ToolCall],
+        *,
+        run_id: str,
+        iteration: int,
+    ) -> ApprovalRequest | None:
+        """Evaluate approval policy for any approval-required tool calls.
+
+        Returns an ``ApprovalRequest`` when execution must pause, or ``None``
+        when all tool calls are authorized to execute.
+        """
+        pending_calls: list[PendingToolCall] = []
+        for tc in tool_calls:
+            registered = self.tools.get(tc.name)
+            if registered is not None and registered.requires_approval:
+                pending_calls.append(
+                    PendingToolCall(
+                        tool_call=tc,
+                        tool_name=tc.name,
+                        arguments=dict(tc.arguments),
+                        requires_approval=True,
+                    )
+                )
+
+        if not pending_calls:
+            return None
+
+        request = ApprovalRequest(
+            run_id=run_id,
+            iteration=iteration,
+            pending_calls=tuple(pending_calls),
+        )
+        if self.approval_policy is None:
+            return request
+
+        decisions = await self.approval_policy.evaluate(request)
+        if decisions is None:
+            return request
+
+        if isinstance(decisions, (str, bytes)) or not isinstance(decisions, Sequence):
+            raise ValueError("ApprovalPolicy.evaluate must return a Sequence of ApprovalResponse or None.")
+
+        pending_ids = {p.tool_call.id for p in pending_calls}
+        seen_ids: set[str] = set()
+        all_approved = True
+
+        for resp in decisions:
+            if not isinstance(resp, ApprovalResponse):
+                raise ValueError(
+                    f"Expected ApprovalResponse from ApprovalPolicy, got {type(resp).__name__}."
+                )
+            if resp.tool_call_id not in pending_ids:
+                raise ValueError(
+                    f"Unexpected tool_call_id {resp.tool_call_id!r} in approval response."
+                )
+            if resp.tool_call_id in seen_ids:
+                raise ValueError(
+                    f"Duplicate approval decision for tool_call_id {resp.tool_call_id!r}."
+                )
+            seen_ids.add(resp.tool_call_id)
+            if resp.decision != "approve":
+                all_approved = False
+
+        missing = pending_ids - seen_ids
+        if missing:
+            raise ValueError(
+                f"Missing approval decisions for tool_call_ids: {sorted(missing)}."
+            )
+
+        return None if all_approved else request
 
     async def _execute_tool_calls(
         self,
@@ -631,6 +720,22 @@ class Agent:
                 self._check_tool_execution_budget(
                     tool_executions, last_response.message.tool_calls
                 )
+                pending_approval = await self._evaluate_approval(
+                    last_response.message.tool_calls,
+                    run_id=run_id,
+                    iteration=iteration,
+                )
+                if pending_approval is not None:
+                    status = "completed"
+                    return AgentResult(
+                        response=last_response,
+                        messages=tuple(history),
+                        iterations=iteration,
+                        max_iterations_reached=False,
+                        termination_reason="awaiting_approval",
+                        tool_executions=tool_executions,
+                        pending_approval=pending_approval,
+                    )
                 # Execute all requested tool calls concurrently, preserving order
                 tool_msgs = await self._execute_tool_calls(
                     last_response.message.tool_calls,
@@ -832,6 +937,18 @@ class Agent:
                     return
 
                 self._check_tool_execution_budget(tool_executions, tool_calls)
+                pending_approval = await self._await_with_run_deadline(
+                    self._evaluate_approval(tool_calls, run_id=run_id, iteration=iteration),
+                    run_deadline,
+                )
+                if pending_approval is not None:
+                    yield StreamChunk(
+                        delta="",
+                        finish_reason="awaiting_approval",
+                        approval_request=pending_approval,
+                    )
+                    status = "completed"
+                    return
                 tool_msgs = await self._await_with_run_deadline(
                     self._execute_tool_calls(tool_calls, iteration=iteration, run_id=run_id),
                     run_deadline,
@@ -880,6 +997,7 @@ async def run_agent(
     output_config: OutputConfig | None = None,
     output_type: type[BaseModel] | None = None,
     parser: OutputParser[Any] | None = None,
+    approval_policy: ApprovalPolicy | None = None,
     **kwargs: Any,
 ) -> AgentResult:
     """Convenience helper to run an agent loop in a single asynchronous call."""
@@ -903,5 +1021,6 @@ async def run_agent(
         output_config=output_config,
         output_type=output_type,
         parser=parser,
+        approval_policy=approval_policy,
     )
     return await agent.run(input_or_messages, **kwargs)
