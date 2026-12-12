@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from slimstack.hitl import ApprovalRequest
 from slimstack.types.messages import Message
 
 
@@ -46,3 +47,4 @@ class StreamChunk(BaseModel):
     tool_calls: tuple[ToolCallDelta, ...] | None = None
     finish_reason: str | None = None
     usage: Usage | None = None
+    approval_request: ApprovalRequest | None = None
