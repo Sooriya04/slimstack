@@ -8,6 +8,8 @@
 - [Document & Chunk Contracts (`slimstack.types`)](documents.md) — Pure data representations `Document` and `Chunk` for RAG pipelines.
 - [Engine I/O Contracts (`slimstack.types`)](engine.md) — Provider-independent execution models `Usage`, `ModelResponse`, and `StreamChunk`.
 - [Model Engine (`slimstack.models`)](models.md) — Unified async client for OpenAI-compatible chat completions and streaming.
-- [Tool Reflection & Execution (`slimstack.tools`)](tools.md) — Lightweight `@tool` decorator, `ToolRegistry`, and argument-validated tool execution.
-- [Agent Execution Loop (`slimstack.agents`)](agents.md) — Autonomous agent loop connecting models and tools.
+- [Tool Reflection & Execution (`slimstack.tools`)](tools.md) — Lightweight `@tool` decorator, `requires_approval` metadata, `ToolRegistry`, and argument-validated tool execution.
+- [Agent Execution Loop (`slimstack.agents`)](agents.md) — Autonomous sync/streaming agent loop with HITL approval, resumption, budgets, and memory integration.
+- [Checkpoints & Recovery (`slimstack.checkpoints`)](checkpoints.md) — Durable `InterruptedRunState`, `CheckpointStore`, and process-restart recovery.
 - [Document Loaders (`slimstack.loaders`)](loaders.md) — Minimal text and document loaders producing `Document` objects.
+- [Document Chunkers (`slimstack.chunkers`)](chunkers.md) — `RecursiveTextChunker` and `MarkdownChunker` with exact source character offsets.

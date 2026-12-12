@@ -68,6 +68,20 @@ A frozen Pydantic model representing execution output:
 | `error` | `str \| None` | Exception message or validation failure details. |
 | `raw_output` | `Any` | Original unformatted Python return value. |
 
+### `@tool` & `Tool(..., requires_approval=False)`
+Mark tools that require Human-in-the-Loop (HITL) authorization before execution:
+
+```python
+from slimstack import tool
+
+@tool(requires_approval=True)
+def delete_file(path: str) -> str:
+    """Delete a file from disk."""
+    return f"deleted:{path}"
+```
+
+`requires_approval` defaults to `False` and is preserved when registering sync functions, async functions, callable instances, or `functools.partial` objects in `ToolRegistry`.
+
 ---
 
 ## 3. Error Handling & Safety
