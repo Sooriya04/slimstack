@@ -110,8 +110,10 @@ def test_hitl_contracts_frozen_and_validated() -> None:
         ApprovalRequest(run_id="run_1", iteration=0, pending_calls=[pending])
     with pytest.raises(ValidationError):
         ApprovalRequest(run_id="run_1", iteration=1, pending_calls=[])
+    resp_cancel = ApprovalResponse(tool_call_id="call_1", decision="cancel")
+    assert resp_cancel.decision == "cancel"
     with pytest.raises(ValidationError):
-        ApprovalResponse(tool_call_id="call_1", decision="cancel")  # type: ignore[arg-type]
+        ApprovalResponse(tool_call_id="call_1", decision="invalid_decision")  # type: ignore[arg-type]
     with pytest.raises(ValidationError, match="modified_arguments"):
         ApprovalResponse(tool_call_id="call_1", decision="edit")
 

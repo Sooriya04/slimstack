@@ -28,6 +28,14 @@ from slimstack.events import (
     ToolErrorEvent,
     ToolStartEvent,
 )
+from slimstack.checkpoints import (
+    CHECKPOINT_VERSION,
+    CheckpointError,
+    CheckpointStatus,
+    CheckpointStore,
+    InMemoryCheckpointStore,
+    InterruptedRunState,
+)
 from slimstack.chunkers import Chunker, MarkdownChunker, RecursiveTextChunker
 from slimstack.context import reduce_context
 from slimstack.embeddings import Embedder, EmbeddingError, OpenAIEmbeddings
@@ -36,6 +44,7 @@ from slimstack.hitl import (
     ApprovalPolicy,
     ApprovalRequest,
     ApprovalResponse,
+    PendingExecution,
     PendingToolCall,
 )
 from slimstack.loaders import MarkdownLoader, PDFLoader, TextLoader
@@ -104,7 +113,11 @@ __all__ = [
     "ApprovalRequest",
     "ApprovalResponse",
     "BooleanParser",
+    "CHECKPOINT_VERSION",
     "CallbackHandler",
+    "CheckpointError",
+    "CheckpointStatus",
+    "CheckpointStore",
     "Chunk",
     "Chunker",
     "ContextBudgetExceededError",
@@ -121,7 +134,9 @@ __all__ = [
     "EntityMemory",
     "EnumParser",
     "ExecutionStatus",
+    "InMemoryCheckpointStore",
     "InMemoryVectorStore",
+    "InterruptedRunState",
     "IterationEvent",
     "JsonParser",
     "KnowledgeGraphMemory",
@@ -150,6 +165,7 @@ __all__ = [
     "OutputParserError",
     "OutputValidationError",
     "PDFLoader",
+    "PendingExecution",
     "PendingToolCall",
     "PydanticParser",
     "RecursiveTextChunker",

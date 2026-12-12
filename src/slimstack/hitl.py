@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Sequence
 from typing import Any, Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from slimstack.types.messages import ToolCall
+from slimstack.types.messages import Message, ToolCall
 
-ApprovalDecision = Literal["approve", "reject", "edit"]
+ApprovalDecision = Literal["approve", "reject", "edit", "cancel"]
 
 
 class PendingToolCall(BaseModel):
@@ -50,6 +51,24 @@ class ApprovalResponse(BaseModel):
         return self
 
 
+class PendingExecution(BaseModel):
+    """In-memory snapshot of a paused Agent execution awaiting approval decisions."""
+
+    model_config = ConfigDict(frozen=True)
+
+    pause_id: str = Field(default_factory=lambda: uuid.uuid4().hex)
+    run_id: str = Field(min_length=1)
+    iteration: int = Field(ge=1)
+    messages: tuple[Message, ...]
+    turn_messages: tuple[Message, ...]
+    fallback_base: tuple[Message, ...] = ()
+    fallback_added: tuple[Message, ...] = ()
+    tool_executions: int = Field(default=0, ge=0)
+    approval_request: ApprovalRequest
+    resolved_results: dict[str, Message] = Field(default_factory=dict)
+    model_kwargs: dict[str, Any] = Field(default_factory=dict)
+
+
 @runtime_checkable
 class ApprovalPolicy(Protocol):
     """Protocol for evaluating tool-call approval requests.
@@ -63,3 +82,8 @@ class ApprovalPolicy(Protocol):
     ) -> Sequence[ApprovalResponse] | None:
         """Evaluate pending tool calls and return decisions, or None if unresolved."""
         ...
+
+
+from slimstack.types.engine import StreamChunk  # noqa: E402
+
+StreamChunk.model_rebuild()

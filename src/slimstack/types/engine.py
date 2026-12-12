@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from pydantic import BaseModel, ConfigDict, Field
 
-from slimstack.hitl import ApprovalRequest
 from slimstack.types.messages import Message
+
+if TYPE_CHECKING:
+    from slimstack.hitl import ApprovalRequest, PendingExecution
 
 
 class Usage(BaseModel):
@@ -48,3 +52,4 @@ class StreamChunk(BaseModel):
     finish_reason: str | None = None
     usage: Usage | None = None
     approval_request: ApprovalRequest | None = None
+    pending_state: PendingExecution | None = None

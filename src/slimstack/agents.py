@@ -14,6 +14,15 @@ from typing import Any, Callable, Literal
 from pydantic import BaseModel, ConfigDict
 
 from slimstack._http import _validate_timeout
+from slimstack.checkpoints import (
+    CheckpointError,
+    CheckpointStatus,
+    CheckpointStore,
+    InterruptedRunState,
+    _utc_now_iso,
+    compute_tool_schema_hash,
+    validate_checkpoint_transition,
+)
 from slimstack.context import (
     load_memory_messages,
     merge_memory_history,
@@ -41,6 +50,7 @@ from slimstack.hitl import (
     ApprovalPolicy,
     ApprovalRequest,
     ApprovalResponse,
+    PendingExecution,
     PendingToolCall,
 )
 from slimstack.models import Model, ModelTimeoutError
@@ -59,6 +69,7 @@ TerminationReason = Literal[
     "max_tool_executions",
     "deadline_exceeded",
     "awaiting_approval",
+    "cancelled",
 ]
 
 
@@ -115,6 +126,7 @@ class AgentResult(BaseModel):
     parsed_output: Any = None
     output_corrections: int = 0
     pending_approval: ApprovalRequest | None = None
+    pending_state: PendingExecution | None = None
 
     @property
     def awaiting_approval(self) -> bool:
@@ -157,6 +169,7 @@ class Agent:
         output_type: type[BaseModel] | None = None,
         parser: OutputParser[Any] | None = None,
         approval_policy: ApprovalPolicy | None = None,
+        checkpoint_store: CheckpointStore | None = None,
     ) -> None:
         self.model = model
         if isinstance(tools, ToolRegistry):
@@ -225,7 +238,12 @@ class Agent:
         )
         if approval_policy is not None and not isinstance(approval_policy, ApprovalPolicy):
             raise TypeError("approval_policy must implement ApprovalPolicy or be None.")
+        if checkpoint_store is not None and not isinstance(checkpoint_store, CheckpointStore):
+            raise TypeError("checkpoint_store must implement CheckpointStore or be None.")
         self.approval_policy = approval_policy
+        self.checkpoint_store = checkpoint_store
+        self._consumed_pauses: set[str] = set()
+        self._resume_locks: dict[str, asyncio.Lock] = {}
 
     @property
     def available_input_tokens(self) -> int | None:
@@ -644,6 +662,254 @@ class Agent:
         finally:
             _callback_handlers.reset(token)
 
+    def _extract_pending_execution(
+        self,
+        state: AgentResult | PendingExecution,
+    ) -> PendingExecution:
+        if isinstance(state, AgentResult):
+            if state.pending_state is None:
+                raise ValueError("AgentResult does not contain a pending execution state.")
+            return state.pending_state
+        if isinstance(state, PendingExecution):
+            return state
+        raise TypeError(
+            f"Expected AgentResult or PendingExecution, got {type(state).__name__}."
+        )
+
+    async def _resolve_pending_execution(
+        self,
+        pending: PendingExecution,
+        decisions: Sequence[ApprovalResponse],
+    ) -> tuple[str, ApprovalRequest | None, PendingExecution | None, list[Message] | None, int]:
+        """Validate and apply human decisions to a paused PendingExecution.
+
+        Returns ``(outcome, next_request, next_state, ordered_tool_msgs, new_tool_executions)``
+        where ``outcome`` is ``"cancelled"``, ``"partial"``, or ``"resolved"``.
+        """
+        if pending.pause_id in self._consumed_pauses:
+            raise ValueError("This paused execution state has already been resolved.")
+        if isinstance(decisions, (str, bytes)) or not isinstance(decisions, Sequence) or not decisions:
+            raise ValueError("At least one ApprovalResponse must be provided.")
+
+        pending_by_id = {p.tool_call.id: p for p in pending.approval_request.pending_calls}
+        seen_ids: set[str] = set()
+        for resp in decisions:
+            if not isinstance(resp, ApprovalResponse):
+                raise ValueError(
+                    f"Expected ApprovalResponse, got {type(resp).__name__}."
+                )
+            if resp.tool_call_id in pending.resolved_results:
+                raise ValueError(f"Tool call {resp.tool_call_id!r} is already resolved.")
+            if resp.tool_call_id not in pending_by_id:
+                raise ValueError(
+                    f"Unknown tool_call_id {resp.tool_call_id!r} in approval decisions."
+                )
+            if resp.tool_call_id in seen_ids:
+                raise ValueError(
+                    f"Duplicate approval decision for tool_call_id {resp.tool_call_id!r}."
+                )
+            seen_ids.add(resp.tool_call_id)
+
+        if any(resp.decision == "cancel" for resp in decisions):
+            self._consumed_pauses.add(pending.pause_id)
+            return ("cancelled", None, None, None, pending.tool_executions)
+
+        # Validate all edited arguments before executing any tools
+        calls_to_execute: list[ToolCall] = []
+        rejected_msgs: dict[str, Message] = {}
+        for resp in decisions:
+            orig_tc = pending_by_id[resp.tool_call_id].tool_call
+            if resp.decision == "edit":
+                registered = self.tools.get(orig_tc.name)
+                if registered is None:
+                    raise ValueError(
+                        f"Cannot edit arguments for unregistered tool {orig_tc.name!r}."
+                    )
+                validated_args = registered.validate_arguments(resp.modified_arguments)
+                calls_to_execute.append(
+                    ToolCall(id=orig_tc.id, name=orig_tc.name, arguments=validated_args)
+                )
+            elif resp.decision == "approve":
+                calls_to_execute.append(orig_tc)
+            elif resp.decision == "reject":
+                reason_suffix = f" Reason: {resp.reason}" if resp.reason else ""
+                rejected_msgs[orig_tc.id] = Message(
+                    role="tool",
+                    content=f"Tool execution for '{orig_tc.name}' was rejected.{reason_suffix}",
+                    tool_call_id=orig_tc.id,
+                )
+
+        new_resolved = dict(pending.resolved_results)
+        new_resolved.update(rejected_msgs)
+        new_tool_executions = pending.tool_executions
+
+        if calls_to_execute:
+            exec_msgs = await self._execute_tool_calls(
+                calls_to_execute,
+                iteration=pending.iteration,
+                run_id=pending.run_id,
+            )
+            new_tool_executions += len(exec_msgs)
+            for tc, msg in zip(calls_to_execute, exec_msgs, strict=True):
+                new_resolved[tc.id] = msg
+
+        remaining_pending = [
+            p for p in pending.approval_request.pending_calls if p.tool_call.id not in seen_ids
+        ]
+        if remaining_pending:
+            self._consumed_pauses.add(pending.pause_id)
+            next_req = ApprovalRequest(
+                run_id=pending.run_id,
+                iteration=pending.iteration,
+                pending_calls=tuple(remaining_pending),
+            )
+            next_state = PendingExecution(
+                run_id=pending.run_id,
+                iteration=pending.iteration,
+                messages=pending.messages,
+                turn_messages=pending.turn_messages,
+                fallback_base=pending.fallback_base,
+                fallback_added=pending.fallback_added,
+                tool_executions=new_tool_executions,
+                approval_request=next_req,
+                resolved_results=new_resolved,
+                model_kwargs=pending.model_kwargs,
+            )
+            return ("partial", next_req, next_state, None, new_tool_executions)
+
+        # All pending calls resolved: execute any safe calls in the batch not yet resolved
+        assistant_calls = pending.messages[-1].tool_calls or ()
+        safe_calls = [tc for tc in assistant_calls if tc.id not in new_resolved]
+        if safe_calls:
+            safe_msgs = await self._execute_tool_calls(
+                safe_calls,
+                iteration=pending.iteration,
+                run_id=pending.run_id,
+            )
+            new_tool_executions += len(safe_msgs)
+            for tc, msg in zip(safe_calls, safe_msgs, strict=True):
+                new_resolved[tc.id] = msg
+
+        self._consumed_pauses.add(pending.pause_id)
+        ordered_msgs = [new_resolved[tc.id] for tc in assistant_calls]
+        return ("resolved", None, None, ordered_msgs, new_tool_executions)
+
+    async def _run_turns(
+        self,
+        *,
+        run_id: str,
+        history: list[Message],
+        fallback_base: list[Message],
+        fallback_added: list[Message],
+        turn_messages: list[Message],
+        progress: list[int],
+        tool_executions: int,
+        last_response: ModelResponse | None,
+        kwargs: dict[str, Any],
+    ) -> AgentResult:
+        while progress[0] < self.max_iterations:
+            progress[0] += 1
+            iteration = progress[0]
+            await _aemit_event(IterationEvent(run_id=run_id, iteration=iteration))
+            tool_schemas = self.tools.get_schemas() if len(self.tools) > 0 else None
+            request_history = self._prepare_context(
+                history,
+                tool_schemas,
+                fallback_history=[*fallback_base, *fallback_added],
+            )
+
+            model_kwargs = self._build_model_kwargs(kwargs)
+            last_response = await self._call_model_turn(
+                request_history,
+                tool_schemas,
+                model_kwargs,
+                run_id=run_id,
+                iteration=iteration,
+            )
+            history.append(last_response.message)
+            turn_messages.append(last_response.message)
+            fallback_added.append(last_response.message)
+
+            if not last_response.message.tool_calls:
+                (
+                    last_response,
+                    parsed_output,
+                    output_corrections,
+                ) = await self._parse_and_correct_output(
+                    history,
+                    turn_messages,
+                    last_response,
+                    model_kwargs,
+                    run_id=run_id,
+                    iteration=iteration,
+                )
+                await persist_memory_turn(self.memory, turn_messages)
+                return AgentResult(
+                    response=last_response,
+                    messages=tuple(history),
+                    iterations=iteration,
+                    max_iterations_reached=False,
+                    termination_reason="completed",
+                    tool_executions=tool_executions,
+                    parsed_output=parsed_output,
+                    output_corrections=output_corrections,
+                )
+
+            self._check_tool_execution_budget(
+                tool_executions, last_response.message.tool_calls
+            )
+            pending_approval = await self._evaluate_approval(
+                last_response.message.tool_calls,
+                run_id=run_id,
+                iteration=iteration,
+            )
+            if pending_approval is not None:
+                pending_state = PendingExecution(
+                    run_id=run_id,
+                    iteration=iteration,
+                    messages=tuple(history),
+                    turn_messages=tuple(turn_messages),
+                    fallback_base=tuple(fallback_base),
+                    fallback_added=tuple(fallback_added),
+                    tool_executions=tool_executions,
+                    approval_request=pending_approval,
+                    model_kwargs=model_kwargs,
+                )
+                await self._save_checkpoint(pending_state, status="awaiting_approval")
+                return AgentResult(
+                    response=last_response,
+                    messages=tuple(history),
+                    iterations=iteration,
+                    max_iterations_reached=False,
+                    termination_reason="awaiting_approval",
+                    tool_executions=tool_executions,
+                    pending_approval=pending_approval,
+                    pending_state=pending_state,
+                )
+
+            tool_msgs = await self._execute_tool_calls(
+                last_response.message.tool_calls,
+                iteration=iteration,
+                run_id=run_id,
+            )
+            tool_executions += len(tool_msgs)
+            history.extend(tool_msgs)
+            turn_messages.extend(tool_msgs)
+            fallback_added.extend(tool_msgs)
+
+        assert last_response is not None
+        if self.raise_on_max_iterations:
+            raise MaxIterationsError(self.max_iterations)
+        await persist_memory_turn(self.memory, turn_messages)
+        return AgentResult(
+            response=last_response,
+            messages=tuple(history),
+            iterations=progress[0],
+            max_iterations_reached=True,
+            termination_reason="max_iterations",
+            tool_executions=tool_executions,
+        )
+
     async def _run_loop(
         self,
         input_or_messages: str | Sequence[Message],
@@ -657,117 +923,328 @@ class Agent:
                 max_iterations=self.max_iterations,
             )
         )
-        iteration = 0
+        progress = [0]
         status: ExecutionStatus = "failed"
         try:
             history, fallback_base, turn_messages = await self._init_run_history(
                 input_or_messages
             )
-            fallback_added: list[Message] = []
-
-            tool_executions = 0
-            last_response: ModelResponse | None = None
-
-            while iteration < self.max_iterations:
-                iteration += 1
-                await _aemit_event(IterationEvent(run_id=run_id, iteration=iteration))
-                tool_schemas = self.tools.get_schemas() if len(self.tools) > 0 else None
-                request_history = self._prepare_context(
-                    history,
-                    tool_schemas,
-                    fallback_history=[*fallback_base, *fallback_added],
-                )
-
-                model_kwargs = self._build_model_kwargs(kwargs)
-                last_response = await self._call_model_turn(
-                    request_history,
-                    tool_schemas,
-                    model_kwargs,
-                    run_id=run_id,
-                    iteration=iteration,
-                )
-                history.append(last_response.message)
-                turn_messages.append(last_response.message)
-                fallback_added.append(last_response.message)
-
-                # If model returned no tool calls, generation is complete
-                if not last_response.message.tool_calls:
-                    (
-                        last_response,
-                        parsed_output,
-                        output_corrections,
-                    ) = await self._parse_and_correct_output(
-                        history,
-                        turn_messages,
-                        last_response,
-                        model_kwargs,
-                        run_id=run_id,
-                        iteration=iteration,
-                    )
-                    await persist_memory_turn(self.memory, turn_messages)
-                    status = "completed"
-                    return AgentResult(
-                        response=last_response,
-                        messages=tuple(history),
-                        iterations=iteration,
-                        max_iterations_reached=False,
-                        termination_reason="completed",
-                        tool_executions=tool_executions,
-                        parsed_output=parsed_output,
-                        output_corrections=output_corrections,
-                    )
-
-                self._check_tool_execution_budget(
-                    tool_executions, last_response.message.tool_calls
-                )
-                pending_approval = await self._evaluate_approval(
-                    last_response.message.tool_calls,
-                    run_id=run_id,
-                    iteration=iteration,
-                )
-                if pending_approval is not None:
-                    status = "completed"
-                    return AgentResult(
-                        response=last_response,
-                        messages=tuple(history),
-                        iterations=iteration,
-                        max_iterations_reached=False,
-                        termination_reason="awaiting_approval",
-                        tool_executions=tool_executions,
-                        pending_approval=pending_approval,
-                    )
-                # Execute all requested tool calls concurrently, preserving order
-                tool_msgs = await self._execute_tool_calls(
-                    last_response.message.tool_calls,
-                    iteration=iteration,
-                    run_id=run_id,
-                )
-                tool_executions += len(tool_msgs)
-                history.extend(tool_msgs)
-                turn_messages.extend(tool_msgs)
-                fallback_added.extend(tool_msgs)
-
-            # Iteration limit reached without terminal text response
-            assert last_response is not None
-            if self.raise_on_max_iterations:
-                raise MaxIterationsError(self.max_iterations)
-            await persist_memory_turn(self.memory, turn_messages)
-            status = "completed"
-            return AgentResult(
-                response=last_response,
-                messages=tuple(history),
-                iterations=iteration,
-                max_iterations_reached=True,
-                termination_reason="max_iterations",
-                tool_executions=tool_executions,
+            result = await self._run_turns(
+                run_id=run_id,
+                history=history,
+                fallback_base=fallback_base,
+                fallback_added=[],
+                turn_messages=turn_messages,
+                progress=progress,
+                tool_executions=0,
+                last_response=None,
+                kwargs=kwargs,
             )
+            status = "completed"
+            return result
         except asyncio.CancelledError:
             status = "cancelled"
             raise
         finally:
             await _aemit_event(
-                AgentEndEvent(run_id=run_id, iterations=iteration, status=status)
+                AgentEndEvent(run_id=run_id, iterations=progress[0], status=status)
             )
+
+    def _build_tool_schema_hashes(
+        self, pending_calls: Sequence[PendingToolCall]
+    ) -> dict[str, str]:
+        hashes: dict[str, str] = {}
+        for p in pending_calls:
+            registered = self.tools.get(p.tool_name)
+            if registered is not None:
+                hashes[p.tool_name] = compute_tool_schema_hash(registered.schema)
+        return hashes
+
+    async def _save_checkpoint(
+        self,
+        pending: PendingExecution,
+        *,
+        status: CheckpointStatus = "awaiting_approval",
+        resolved_decisions: dict[str, ApprovalResponse] | None = None,
+        created_at: str | None = None,
+    ) -> InterruptedRunState | None:
+        if self.checkpoint_store is None:
+            return None
+        now = _utc_now_iso()
+        checkpoint = InterruptedRunState(
+            pause_id=pending.pause_id,
+            run_id=pending.run_id,
+            status=status,
+            iteration=pending.iteration,
+            messages=pending.messages,
+            turn_messages=pending.turn_messages,
+            fallback_base=pending.fallback_base,
+            fallback_added=pending.fallback_added,
+            pending_calls=pending.approval_request.pending_calls if status == "awaiting_approval" else (),
+            completed_tool_results=dict(pending.resolved_results),
+            resolved_decisions=dict(resolved_decisions or {}),
+            tool_executions=pending.tool_executions,
+            max_iterations=self.max_iterations,
+            max_tool_executions=self.max_tool_executions,
+            tool_schema_hashes=self._build_tool_schema_hashes(
+                pending.approval_request.pending_calls
+            ),
+            created_at=created_at or now,
+            updated_at=now,
+        )
+        await self.checkpoint_store.save(checkpoint)
+        return checkpoint
+
+    async def _update_terminal_checkpoint(
+        self,
+        checkpoint: InterruptedRunState,
+        target_status: CheckpointStatus,
+        *,
+        messages: tuple[Message, ...] | None = None,
+        turn_messages: tuple[Message, ...] | None = None,
+        tool_executions: int | None = None,
+    ) -> None:
+        if self.checkpoint_store is None:
+            return
+        validate_checkpoint_transition(checkpoint.status, target_status)
+        updated = InterruptedRunState(
+            checkpoint_version=checkpoint.checkpoint_version,
+            pause_id=checkpoint.pause_id,
+            run_id=checkpoint.run_id,
+            status=target_status,
+            iteration=checkpoint.iteration,
+            messages=messages if messages is not None else checkpoint.messages,
+            turn_messages=turn_messages if turn_messages is not None else checkpoint.turn_messages,
+            fallback_base=checkpoint.fallback_base,
+            fallback_added=checkpoint.fallback_added,
+            pending_calls=(),
+            completed_tool_results=checkpoint.completed_tool_results,
+            resolved_decisions=checkpoint.resolved_decisions,
+            tool_executions=tool_executions if tool_executions is not None else checkpoint.tool_executions,
+            max_iterations=checkpoint.max_iterations,
+            max_tool_executions=checkpoint.max_tool_executions,
+            tool_schema_hashes=checkpoint.tool_schema_hashes,
+            created_at=checkpoint.created_at,
+            updated_at=_utc_now_iso(),
+        )
+        await self.checkpoint_store.save(updated)
+
+    async def _load_and_claim_checkpoint(
+        self, run_id: str
+    ) -> tuple[InterruptedRunState, PendingExecution]:
+        if self.checkpoint_store is None:
+            raise CheckpointError("Agent has no configured checkpoint_store.")
+        checkpoint = await self.checkpoint_store.load(run_id)
+        if checkpoint is None:
+            raise CheckpointError(f"No checkpoint found for run_id={run_id!r}.")
+        validate_checkpoint_transition(checkpoint.status, "resuming")
+
+        for pending_call in checkpoint.pending_calls:
+            registered = self.tools.get(pending_call.tool_name)
+            if registered is None:
+                raise CheckpointError(
+                    f"Tool {pending_call.tool_name!r} is not registered on this Agent."
+                )
+            expected_hash = checkpoint.tool_schema_hashes.get(pending_call.tool_name)
+            if expected_hash is not None:
+                current_hash = compute_tool_schema_hash(registered.schema)
+                if current_hash != expected_hash:
+                    raise CheckpointError(
+                        f"Tool schema for {pending_call.tool_name!r} has changed "
+                        "since checkpoint was created."
+                    )
+
+        claiming = InterruptedRunState(
+            checkpoint_version=checkpoint.checkpoint_version,
+            pause_id=checkpoint.pause_id,
+            run_id=checkpoint.run_id,
+            status="resuming",
+            iteration=checkpoint.iteration,
+            messages=checkpoint.messages,
+            turn_messages=checkpoint.turn_messages,
+            fallback_base=checkpoint.fallback_base,
+            fallback_added=checkpoint.fallback_added,
+            pending_calls=checkpoint.pending_calls,
+            completed_tool_results=checkpoint.completed_tool_results,
+            resolved_decisions=checkpoint.resolved_decisions,
+            tool_executions=checkpoint.tool_executions,
+            max_iterations=checkpoint.max_iterations,
+            max_tool_executions=checkpoint.max_tool_executions,
+            tool_schema_hashes=checkpoint.tool_schema_hashes,
+            created_at=checkpoint.created_at,
+            updated_at=_utc_now_iso(),
+        )
+        await self.checkpoint_store.save(claiming)
+
+        req = ApprovalRequest(
+            run_id=checkpoint.run_id,
+            iteration=checkpoint.iteration,
+            pending_calls=checkpoint.pending_calls,
+        )
+        pending = PendingExecution(
+            pause_id=checkpoint.pause_id,
+            run_id=checkpoint.run_id,
+            iteration=checkpoint.iteration,
+            messages=checkpoint.messages,
+            turn_messages=checkpoint.turn_messages,
+            fallback_base=checkpoint.fallback_base,
+            fallback_added=checkpoint.fallback_added,
+            tool_executions=checkpoint.tool_executions,
+            approval_request=req,
+            resolved_results=dict(checkpoint.completed_tool_results),
+        )
+        return claiming, pending
+
+    async def resume_from_checkpoint(
+        self,
+        run_id: str,
+        decisions: Sequence[ApprovalResponse],
+        *,
+        callbacks: Sequence[CallbackLike] | None = None,
+    ) -> AgentResult:
+        """Load a durable checkpoint by run_id, validate tools, and resume execution."""
+        lock = self._resume_locks.setdefault(run_id, asyncio.Lock())
+        async with lock:
+            claiming, pending = await self._load_and_claim_checkpoint(run_id)
+            try:
+                result = await self.resume(pending, decisions, callbacks=callbacks)
+            except Exception:
+                await self._update_terminal_checkpoint(claiming, "failed")
+                raise
+
+            if result.termination_reason == "cancelled":
+                await self._update_terminal_checkpoint(
+                    claiming,
+                    "cancelled",
+                    tool_executions=result.tool_executions,
+                )
+            elif result.termination_reason == "awaiting_approval" and result.pending_state is not None:
+                await self._save_checkpoint(
+                    result.pending_state,
+                    status="awaiting_approval",
+                    resolved_decisions={d.tool_call_id: d for d in decisions},
+                    created_at=claiming.created_at,
+                )
+            else:
+                await self._update_terminal_checkpoint(
+                    claiming,
+                    "completed",
+                    messages=result.messages,
+                    tool_executions=result.tool_executions,
+                )
+            return result
+
+    async def astream_resume_from_checkpoint(
+        self,
+        run_id: str,
+        decisions: Sequence[ApprovalResponse],
+        *,
+        callbacks: Sequence[CallbackLike] | None = None,
+    ) -> AsyncIterator[StreamChunk]:
+        """Load a durable checkpoint by run_id and stream resumed execution."""
+        lock = self._resume_locks.setdefault(run_id, asyncio.Lock())
+        async with lock:
+            claiming, pending = await self._load_and_claim_checkpoint(run_id)
+            last_chunk: StreamChunk | None = None
+            try:
+                async for chunk in self.astream_resume(
+                    pending, decisions, callbacks=callbacks
+                ):
+                    last_chunk = chunk
+                    yield chunk
+            except Exception:
+                await self._update_terminal_checkpoint(claiming, "failed")
+                raise
+
+            if last_chunk is not None and last_chunk.finish_reason == "cancelled":
+                await self._update_terminal_checkpoint(claiming, "cancelled")
+            elif (
+                last_chunk is not None
+                and last_chunk.finish_reason == "awaiting_approval"
+                and last_chunk.pending_state is not None
+            ):
+                await self._save_checkpoint(
+                    last_chunk.pending_state,
+                    status="awaiting_approval",
+                    resolved_decisions={d.tool_call_id: d for d in decisions},
+                    created_at=claiming.created_at,
+                )
+            else:
+                await self._update_terminal_checkpoint(claiming, "completed")
+
+    async def resume(
+        self,
+        state: AgentResult | PendingExecution,
+        decisions: Sequence[ApprovalResponse],
+        *,
+        callbacks: Sequence[CallbackLike] | None = None,
+    ) -> AgentResult:
+        """Resume a paused Agent execution with human approval decisions."""
+        pending = self._extract_pending_execution(state)
+        scoped = self._scoped_callbacks(callbacks)
+        token = _callback_handlers.set(scoped)
+        status: ExecutionStatus = "failed"
+        progress = [pending.iteration]
+        try:
+            (
+                outcome,
+                next_req,
+                next_state,
+                ordered_msgs,
+                new_tool_executions,
+            ) = await self._resolve_pending_execution(pending, decisions)
+
+            last_response = ModelResponse(message=pending.messages[-1])
+            if outcome == "cancelled":
+                status = "cancelled"
+                return AgentResult(
+                    response=last_response,
+                    messages=pending.messages,
+                    iterations=pending.iteration,
+                    max_iterations_reached=False,
+                    termination_reason="cancelled",
+                    tool_executions=new_tool_executions,
+                )
+            if outcome == "partial":
+                status = "completed"
+                return AgentResult(
+                    response=last_response,
+                    messages=pending.messages,
+                    iterations=pending.iteration,
+                    max_iterations_reached=False,
+                    termination_reason="awaiting_approval",
+                    tool_executions=new_tool_executions,
+                    pending_approval=next_req,
+                    pending_state=next_state,
+                )
+
+            assert ordered_msgs is not None
+            history = [*pending.messages, *ordered_msgs]
+            turn_messages = [*pending.turn_messages, *ordered_msgs]
+            fallback_added = [*pending.fallback_added, *ordered_msgs]
+            result = await self._run_turns(
+                run_id=pending.run_id,
+                history=history,
+                fallback_base=list(pending.fallback_base),
+                fallback_added=fallback_added,
+                turn_messages=turn_messages,
+                progress=progress,
+                tool_executions=new_tool_executions,
+                last_response=last_response,
+                kwargs=dict(pending.model_kwargs),
+            )
+            status = "completed"
+            return result
+        except asyncio.CancelledError:
+            status = "cancelled"
+            raise
+        finally:
+            try:
+                await _aemit_event(
+                    AgentEndEvent(run_id=pending.run_id, iterations=progress[0], status=status)
+                )
+            finally:
+                _callback_handlers.reset(token)
 
     def _deadline_timeout_message(self) -> str:
         if self.run_timeout is not None and self.deadline is None:
@@ -791,6 +1268,179 @@ class Agent:
         except asyncio.TimeoutError:
             raise AgentTimeoutError(self._deadline_timeout_message()) from None
 
+    async def _stream_turns(
+        self,
+        *,
+        run_id: str,
+        loop: asyncio.AbstractEventLoop,
+        run_deadline: float | None,
+        history: list[Message],
+        fallback_base: list[Message],
+        fallback_added: list[Message],
+        turn_messages: list[Message],
+        progress: list[int],
+        tool_executions: int,
+        kwargs: dict[str, Any],
+    ) -> AsyncIterator[StreamChunk]:
+        while progress[0] < self.max_iterations:
+            progress[0] += 1
+            iteration = progress[0]
+            await _aemit_event(IterationEvent(run_id=run_id, iteration=iteration))
+            tool_schemas = self.tools.get_schemas() if len(self.tools) > 0 else None
+            request_history = self._prepare_context(
+                history,
+                tool_schemas,
+                fallback_history=[*fallback_base, *fallback_added],
+            )
+
+            text_parts: list[str] = []
+            tc_accum: dict[int, dict[str, Any]] = {}
+            last_usage: Usage | None = None
+
+            model_deadline = (
+                loop.time() + self.model_timeout if self.model_timeout is not None else None
+            )
+            await _aemit_event(
+                ModelStartEvent(
+                    run_id=run_id,
+                    model=self.model.model_name,
+                    iteration=iteration,
+                    message_count=len(request_history),
+                    stream=True,
+                )
+            )
+            stream_kwargs = self._build_model_kwargs(kwargs)
+            stream = self.model.astream(request_history, tools=tool_schemas, **stream_kwargs)
+            try:
+                while True:
+                    run_rem = run_deadline - loop.time() if run_deadline is not None else None
+                    if run_rem is not None and run_rem <= 0:
+                        raise AgentTimeoutError(self._deadline_timeout_message())
+                    model_rem = (
+                        model_deadline - loop.time() if model_deadline is not None else None
+                    )
+                    if model_rem is not None and model_rem <= 0:
+                        raise ModelTimeoutError(
+                            f"Agent model stream timed out after {self.model_timeout}s."
+                        )
+
+                    if run_rem is not None and model_rem is not None:
+                        step_timeout: float | None = min(run_rem, model_rem)
+                        run_won = run_rem <= model_rem
+                    elif run_rem is not None:
+                        step_timeout = run_rem
+                        run_won = True
+                    elif model_rem is not None:
+                        step_timeout = model_rem
+                        run_won = False
+                    else:
+                        step_timeout = None
+                        run_won = False
+
+                    try:
+                        if step_timeout is not None:
+                            chunk = await asyncio.wait_for(
+                                stream.__anext__(), timeout=step_timeout
+                            )
+                        else:
+                            chunk = await stream.__anext__()
+                    except StopAsyncIteration:
+                        break
+                    except asyncio.TimeoutError:
+                        if run_won:
+                            raise AgentTimeoutError(
+                                self._deadline_timeout_message()
+                            ) from None
+                        raise ModelTimeoutError(
+                            f"Agent model stream timed out after {self.model_timeout}s."
+                        ) from None
+
+                    if chunk.usage is not None:
+                        last_usage = chunk.usage
+                    if chunk.delta:
+                        text_parts.append(chunk.delta)
+                    if chunk.tool_calls:
+                        for tc_delta in chunk.tool_calls:
+                            entry = tc_accum.setdefault(
+                                tc_delta.index, {"id": "", "name": "", "args": []}
+                            )
+                            if tc_delta.id:
+                                entry["id"] += tc_delta.id
+                            if tc_delta.name:
+                                entry["name"] += tc_delta.name
+                            if tc_delta.arguments_delta:
+                                entry["args"].append(tc_delta.arguments_delta)
+                    yield chunk
+            finally:
+                await stream.aclose()
+            await _aemit_event(
+                ModelEndEvent(
+                    run_id=run_id,
+                    model=self.model.model_name,
+                    iteration=iteration,
+                    stream=True,
+                    usage=last_usage,
+                )
+            )
+
+            tool_calls = self._reconstruct_tool_calls(tc_accum)
+            assistant_msg = Message(
+                role="assistant",
+                content="".join(text_parts) or None,
+                tool_calls=tool_calls,
+            )
+            history.append(assistant_msg)
+            turn_messages.append(assistant_msg)
+            fallback_added.append(assistant_msg)
+            if not tool_calls:
+                await self._await_with_run_deadline(
+                    persist_memory_turn(self.memory, turn_messages), run_deadline
+                )
+                return
+
+            self._check_tool_execution_budget(tool_executions, tool_calls)
+            pending_approval = await self._await_with_run_deadline(
+                self._evaluate_approval(tool_calls, run_id=run_id, iteration=iteration),
+                run_deadline,
+            )
+            if pending_approval is not None:
+                pending_state = PendingExecution(
+                    run_id=run_id,
+                    iteration=iteration,
+                    messages=tuple(history),
+                    turn_messages=tuple(turn_messages),
+                    fallback_base=tuple(fallback_base),
+                    fallback_added=tuple(fallback_added),
+                    tool_executions=tool_executions,
+                    approval_request=pending_approval,
+                    model_kwargs=stream_kwargs,
+                )
+                yield StreamChunk(
+                    delta="",
+                    finish_reason="awaiting_approval",
+                    approval_request=pending_approval,
+                    pending_state=pending_state,
+                )
+                await self._await_with_run_deadline(
+                    self._save_checkpoint(pending_state, status="awaiting_approval"),
+                    run_deadline,
+                )
+                return
+            tool_msgs = await self._await_with_run_deadline(
+                self._execute_tool_calls(tool_calls, iteration=iteration, run_id=run_id),
+                run_deadline,
+            )
+            tool_executions += len(tool_msgs)
+            history.extend(tool_msgs)
+            turn_messages.extend(tool_msgs)
+            fallback_added.extend(tool_msgs)
+
+        if self.raise_on_max_iterations:
+            raise MaxIterationsError(self.max_iterations)
+        await self._await_with_run_deadline(
+            persist_memory_turn(self.memory, turn_messages), run_deadline
+        )
+
     async def astream(
         self,
         input_or_messages: str | Sequence[Message],
@@ -804,7 +1454,7 @@ class Agent:
         run_id = uuid.uuid4().hex
         token = _callback_handlers.set(self._scoped_callbacks(callbacks))
 
-        iteration = 0
+        progress = [0]
         status: ExecutionStatus = "failed"
         try:
             await _aemit_event(
@@ -817,152 +1467,23 @@ class Agent:
             history, fallback_base, turn_messages = await self._await_with_run_deadline(
                 self._init_run_history(input_or_messages), run_deadline
             )
-            fallback_added: list[Message] = []
-            tool_executions = 0
-
-            while iteration < self.max_iterations:
-                iteration += 1
-                await _aemit_event(IterationEvent(run_id=run_id, iteration=iteration))
-                tool_schemas = self.tools.get_schemas() if len(self.tools) > 0 else None
-                request_history = self._prepare_context(
-                    history,
-                    tool_schemas,
-                    fallback_history=[*fallback_base, *fallback_added],
-                )
-
-                text_parts: list[str] = []
-                tc_accum: dict[int, dict[str, Any]] = {}
-                last_usage: Usage | None = None
-
-                model_deadline = (
-                    loop.time() + self.model_timeout if self.model_timeout is not None else None
-                )
-                await _aemit_event(
-                    ModelStartEvent(
-                        run_id=run_id,
-                        model=self.model.model_name,
-                        iteration=iteration,
-                        message_count=len(request_history),
-                        stream=True,
-                    )
-                )
-                stream_kwargs = self._build_model_kwargs(kwargs)
-                stream = self.model.astream(request_history, tools=tool_schemas, **stream_kwargs)
-                try:
-                    while True:
-                        run_rem = run_deadline - loop.time() if run_deadline is not None else None
-                        if run_rem is not None and run_rem <= 0:
-                            raise AgentTimeoutError(self._deadline_timeout_message())
-                        model_rem = (
-                            model_deadline - loop.time() if model_deadline is not None else None
-                        )
-                        if model_rem is not None and model_rem <= 0:
-                            raise ModelTimeoutError(
-                                f"Agent model stream timed out after {self.model_timeout}s."
-                            )
-
-                        if run_rem is not None and model_rem is not None:
-                            step_timeout: float | None = min(run_rem, model_rem)
-                            run_won = run_rem <= model_rem
-                        elif run_rem is not None:
-                            step_timeout = run_rem
-                            run_won = True
-                        elif model_rem is not None:
-                            step_timeout = model_rem
-                            run_won = False
-                        else:
-                            step_timeout = None
-                            run_won = False
-
-                        try:
-                            if step_timeout is not None:
-                                chunk = await asyncio.wait_for(
-                                    stream.__anext__(), timeout=step_timeout
-                                )
-                            else:
-                                chunk = await stream.__anext__()
-                        except StopAsyncIteration:
-                            break
-                        except asyncio.TimeoutError:
-                            if run_won:
-                                raise AgentTimeoutError(
-                                    self._deadline_timeout_message()
-                                ) from None
-                            raise ModelTimeoutError(
-                                f"Agent model stream timed out after {self.model_timeout}s."
-                            ) from None
-
-                        if chunk.usage is not None:
-                            last_usage = chunk.usage
-                        if chunk.delta:
-                            text_parts.append(chunk.delta)
-                        if chunk.tool_calls:
-                            for tc_delta in chunk.tool_calls:
-                                entry = tc_accum.setdefault(
-                                    tc_delta.index, {"id": "", "name": "", "args": []}
-                                )
-                                if tc_delta.id:
-                                    entry["id"] += tc_delta.id
-                                if tc_delta.name:
-                                    entry["name"] += tc_delta.name
-                                if tc_delta.arguments_delta:
-                                    entry["args"].append(tc_delta.arguments_delta)
-                        yield chunk
-                finally:
-                    await stream.aclose()
-                await _aemit_event(
-                    ModelEndEvent(
-                        run_id=run_id,
-                        model=self.model.model_name,
-                        iteration=iteration,
-                        stream=True,
-                        usage=last_usage,
-                    )
-                )
-
-                tool_calls = self._reconstruct_tool_calls(tc_accum)
-                assistant_msg = Message(
-                    role="assistant",
-                    content="".join(text_parts) or None,
-                    tool_calls=tool_calls,
-                )
-                history.append(assistant_msg)
-                turn_messages.append(assistant_msg)
-                fallback_added.append(assistant_msg)
-                if not tool_calls:
-                    await self._await_with_run_deadline(
-                        persist_memory_turn(self.memory, turn_messages), run_deadline
-                    )
-                    status = "completed"
-                    return
-
-                self._check_tool_execution_budget(tool_executions, tool_calls)
-                pending_approval = await self._await_with_run_deadline(
-                    self._evaluate_approval(tool_calls, run_id=run_id, iteration=iteration),
-                    run_deadline,
-                )
-                if pending_approval is not None:
-                    yield StreamChunk(
-                        delta="",
-                        finish_reason="awaiting_approval",
-                        approval_request=pending_approval,
-                    )
-                    status = "completed"
-                    return
-                tool_msgs = await self._await_with_run_deadline(
-                    self._execute_tool_calls(tool_calls, iteration=iteration, run_id=run_id),
-                    run_deadline,
-                )
-                tool_executions += len(tool_msgs)
-                history.extend(tool_msgs)
-                turn_messages.extend(tool_msgs)
-                fallback_added.extend(tool_msgs)
-
-            if self.raise_on_max_iterations:
-                raise MaxIterationsError(self.max_iterations)
-            await self._await_with_run_deadline(
-                persist_memory_turn(self.memory, turn_messages), run_deadline
+            inner = self._stream_turns(
+                run_id=run_id,
+                loop=loop,
+                run_deadline=run_deadline,
+                history=history,
+                fallback_base=fallback_base,
+                fallback_added=[],
+                turn_messages=turn_messages,
+                progress=progress,
+                tool_executions=0,
+                kwargs=kwargs,
             )
+            try:
+                async for chunk in inner:
+                    yield chunk
+            finally:
+                await inner.aclose()
             status = "completed"
         except (asyncio.CancelledError, GeneratorExit):
             status = "cancelled"
@@ -970,7 +1491,76 @@ class Agent:
         finally:
             try:
                 await _aemit_event(
-                    AgentEndEvent(run_id=run_id, iterations=iteration, status=status)
+                    AgentEndEvent(run_id=run_id, iterations=progress[0], status=status)
+                )
+            finally:
+                _callback_handlers.reset(token)
+
+    async def astream_resume(
+        self,
+        state: AgentResult | PendingExecution,
+        decisions: Sequence[ApprovalResponse],
+        *,
+        callbacks: Sequence[CallbackLike] | None = None,
+    ) -> AsyncIterator[StreamChunk]:
+        """Resume a paused streaming Agent execution with human approval decisions."""
+        pending = self._extract_pending_execution(state)
+        loop = asyncio.get_running_loop()
+        run_deadline = self._resolve_run_deadline()
+        token = _callback_handlers.set(self._scoped_callbacks(callbacks))
+        progress = [pending.iteration]
+        status: ExecutionStatus = "failed"
+        try:
+            (
+                outcome,
+                next_req,
+                next_state,
+                ordered_msgs,
+                new_tool_executions,
+            ) = await self._await_with_run_deadline(
+                self._resolve_pending_execution(pending, decisions),
+                run_deadline,
+            )
+            if outcome == "cancelled":
+                yield StreamChunk(delta="", finish_reason="cancelled")
+                status = "cancelled"
+                return
+            if outcome == "partial":
+                yield StreamChunk(
+                    delta="",
+                    finish_reason="awaiting_approval",
+                    approval_request=next_req,
+                    pending_state=next_state,
+                )
+                status = "completed"
+                return
+
+            assert ordered_msgs is not None
+            inner = self._stream_turns(
+                run_id=pending.run_id,
+                loop=loop,
+                run_deadline=run_deadline,
+                history=[*pending.messages, *ordered_msgs],
+                fallback_base=list(pending.fallback_base),
+                fallback_added=[*pending.fallback_added, *ordered_msgs],
+                turn_messages=[*pending.turn_messages, *ordered_msgs],
+                progress=progress,
+                tool_executions=new_tool_executions,
+                kwargs=dict(pending.model_kwargs),
+            )
+            try:
+                async for chunk in inner:
+                    yield chunk
+            finally:
+                await inner.aclose()
+            status = "completed"
+        except (asyncio.CancelledError, GeneratorExit):
+            status = "cancelled"
+            raise
+        finally:
+            try:
+                await _aemit_event(
+                    AgentEndEvent(run_id=pending.run_id, iterations=progress[0], status=status)
                 )
             finally:
                 _callback_handlers.reset(token)
@@ -998,6 +1588,7 @@ async def run_agent(
     output_type: type[BaseModel] | None = None,
     parser: OutputParser[Any] | None = None,
     approval_policy: ApprovalPolicy | None = None,
+    checkpoint_store: CheckpointStore | None = None,
     **kwargs: Any,
 ) -> AgentResult:
     """Convenience helper to run an agent loop in a single asynchronous call."""
@@ -1022,5 +1613,6 @@ async def run_agent(
         output_type=output_type,
         parser=parser,
         approval_policy=approval_policy,
+        checkpoint_store=checkpoint_store,
     )
     return await agent.run(input_or_messages, **kwargs)
