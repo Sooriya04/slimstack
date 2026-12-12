@@ -23,6 +23,15 @@ class PendingToolCall(BaseModel):
     arguments: dict[str, Any]
     requires_approval: bool = True
 
+    @model_validator(mode="after")
+    def _validate_tool_identity(self) -> PendingToolCall:
+        if self.tool_name != self.tool_call.name:
+            raise ValueError(
+                f"PendingToolCall.tool_name ({self.tool_name!r}) must match "
+                f"tool_call.name ({self.tool_call.name!r})."
+            )
+        return self
+
 
 class ApprovalRequest(BaseModel):
     """Batch of pending tool calls presented to an ApprovalPolicy."""

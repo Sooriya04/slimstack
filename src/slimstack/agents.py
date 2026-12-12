@@ -676,16 +676,12 @@ class Agent:
             f"Expected AgentResult or PendingExecution, got {type(state).__name__}."
         )
 
-    async def _resolve_pending_execution(
+    def _validate_pending_decisions(
         self,
         pending: PendingExecution,
         decisions: Sequence[ApprovalResponse],
-    ) -> tuple[str, ApprovalRequest | None, PendingExecution | None, list[Message] | None, int]:
-        """Validate and apply human decisions to a paused PendingExecution.
-
-        Returns ``(outcome, next_request, next_state, ordered_tool_msgs, new_tool_executions)``
-        where ``outcome`` is ``"cancelled"``, ``"partial"``, or ``"resolved"``.
-        """
+    ) -> tuple[list[ToolCall], dict[str, Message], set[str], bool]:
+        """Validate decisions and edited arguments without executing tools."""
         if pending.pause_id in self._consumed_pauses:
             raise ValueError("This paused execution state has already been resolved.")
         if isinstance(decisions, (str, bytes)) or not isinstance(decisions, Sequence) or not decisions:
@@ -711,10 +707,8 @@ class Agent:
             seen_ids.add(resp.tool_call_id)
 
         if any(resp.decision == "cancel" for resp in decisions):
-            self._consumed_pauses.add(pending.pause_id)
-            return ("cancelled", None, None, None, pending.tool_executions)
+            return [], {}, seen_ids, True
 
-        # Validate all edited arguments before executing any tools
         calls_to_execute: list[ToolCall] = []
         rejected_msgs: dict[str, Message] = {}
         for resp in decisions:
@@ -738,6 +732,25 @@ class Agent:
                     content=f"Tool execution for '{orig_tc.name}' was rejected.{reason_suffix}",
                     tool_call_id=orig_tc.id,
                 )
+
+        return calls_to_execute, rejected_msgs, seen_ids, False
+
+    async def _resolve_pending_execution(
+        self,
+        pending: PendingExecution,
+        decisions: Sequence[ApprovalResponse],
+    ) -> tuple[str, ApprovalRequest | None, PendingExecution | None, list[Message] | None, int]:
+        """Validate and apply human decisions to a paused PendingExecution.
+
+        Returns ``(outcome, next_request, next_state, ordered_tool_msgs, new_tool_executions)``
+        where ``outcome`` is ``"cancelled"``, ``"partial"``, or ``"resolved"``.
+        """
+        calls_to_execute, rejected_msgs, seen_ids, is_cancelled = (
+            self._validate_pending_decisions(pending, decisions)
+        )
+        if is_cancelled:
+            self._consumed_pauses.add(pending.pause_id)
+            return ("cancelled", None, None, None, pending.tool_executions)
 
         new_resolved = dict(pending.resolved_results)
         new_resolved.update(rejected_msgs)
@@ -1030,7 +1043,9 @@ class Agent:
         await self.checkpoint_store.save(updated)
 
     async def _load_and_claim_checkpoint(
-        self, run_id: str
+        self,
+        run_id: str,
+        decisions: Sequence[ApprovalResponse],
     ) -> tuple[InterruptedRunState, PendingExecution]:
         if self.checkpoint_store is None:
             raise CheckpointError("Agent has no configured checkpoint_store.")
@@ -1046,13 +1061,36 @@ class Agent:
                     f"Tool {pending_call.tool_name!r} is not registered on this Agent."
                 )
             expected_hash = checkpoint.tool_schema_hashes.get(pending_call.tool_name)
-            if expected_hash is not None:
-                current_hash = compute_tool_schema_hash(registered.schema)
-                if current_hash != expected_hash:
-                    raise CheckpointError(
-                        f"Tool schema for {pending_call.tool_name!r} has changed "
-                        "since checkpoint was created."
-                    )
+            if expected_hash is None:
+                raise CheckpointError(
+                    f"Missing tool schema hash for {pending_call.tool_name!r} in checkpoint."
+                )
+            current_hash = compute_tool_schema_hash(registered.schema)
+            if current_hash != expected_hash:
+                raise CheckpointError(
+                    f"Tool schema for {pending_call.tool_name!r} has changed "
+                    "since checkpoint was created."
+                )
+
+        req = ApprovalRequest(
+            run_id=checkpoint.run_id,
+            iteration=checkpoint.iteration,
+            pending_calls=checkpoint.pending_calls,
+        )
+        pending = PendingExecution(
+            pause_id=checkpoint.pause_id,
+            run_id=checkpoint.run_id,
+            iteration=checkpoint.iteration,
+            messages=checkpoint.messages,
+            turn_messages=checkpoint.turn_messages,
+            fallback_base=checkpoint.fallback_base,
+            fallback_added=checkpoint.fallback_added,
+            tool_executions=checkpoint.tool_executions,
+            approval_request=req,
+            resolved_results=dict(checkpoint.completed_tool_results),
+        )
+        # Validate decisions before claiming 'resuming' so invalid input leaves checkpoint recoverable.
+        self._validate_pending_decisions(pending, decisions)
 
         claiming = InterruptedRunState(
             checkpoint_version=checkpoint.checkpoint_version,
@@ -1075,24 +1113,6 @@ class Agent:
             updated_at=_utc_now_iso(),
         )
         await self.checkpoint_store.save(claiming)
-
-        req = ApprovalRequest(
-            run_id=checkpoint.run_id,
-            iteration=checkpoint.iteration,
-            pending_calls=checkpoint.pending_calls,
-        )
-        pending = PendingExecution(
-            pause_id=checkpoint.pause_id,
-            run_id=checkpoint.run_id,
-            iteration=checkpoint.iteration,
-            messages=checkpoint.messages,
-            turn_messages=checkpoint.turn_messages,
-            fallback_base=checkpoint.fallback_base,
-            fallback_added=checkpoint.fallback_added,
-            tool_executions=checkpoint.tool_executions,
-            approval_request=req,
-            resolved_results=dict(checkpoint.completed_tool_results),
-        )
         return claiming, pending
 
     async def resume_from_checkpoint(
@@ -1105,9 +1125,12 @@ class Agent:
         """Load a durable checkpoint by run_id, validate tools, and resume execution."""
         lock = self._resume_locks.setdefault(run_id, asyncio.Lock())
         async with lock:
-            claiming, pending = await self._load_and_claim_checkpoint(run_id)
+            claiming, pending = await self._load_and_claim_checkpoint(run_id, decisions)
             try:
                 result = await self.resume(pending, decisions, callbacks=callbacks)
+            except asyncio.CancelledError:
+                await self._update_terminal_checkpoint(claiming, "cancelled")
+                raise
             except Exception:
                 await self._update_terminal_checkpoint(claiming, "failed")
                 raise
@@ -1119,10 +1142,14 @@ class Agent:
                     tool_executions=result.tool_executions,
                 )
             elif result.termination_reason == "awaiting_approval" and result.pending_state is not None:
+                merged_decisions = {
+                    **claiming.resolved_decisions,
+                    **{d.tool_call_id: d for d in decisions},
+                }
                 await self._save_checkpoint(
                     result.pending_state,
                     status="awaiting_approval",
-                    resolved_decisions={d.tool_call_id: d for d in decisions},
+                    resolved_decisions=merged_decisions,
                     created_at=claiming.created_at,
                 )
             else:
@@ -1144,7 +1171,7 @@ class Agent:
         """Load a durable checkpoint by run_id and stream resumed execution."""
         lock = self._resume_locks.setdefault(run_id, asyncio.Lock())
         async with lock:
-            claiming, pending = await self._load_and_claim_checkpoint(run_id)
+            claiming, pending = await self._load_and_claim_checkpoint(run_id, decisions)
             last_chunk: StreamChunk | None = None
             try:
                 async for chunk in self.astream_resume(
@@ -1152,6 +1179,9 @@ class Agent:
                 ):
                     last_chunk = chunk
                     yield chunk
+            except (asyncio.CancelledError, GeneratorExit):
+                await self._update_terminal_checkpoint(claiming, "cancelled")
+                raise
             except Exception:
                 await self._update_terminal_checkpoint(claiming, "failed")
                 raise
@@ -1163,10 +1193,14 @@ class Agent:
                 and last_chunk.finish_reason == "awaiting_approval"
                 and last_chunk.pending_state is not None
             ):
+                merged_decisions = {
+                    **claiming.resolved_decisions,
+                    **{d.tool_call_id: d for d in decisions},
+                }
                 await self._save_checkpoint(
                     last_chunk.pending_state,
                     status="awaiting_approval",
-                    resolved_decisions={d.tool_call_id: d for d in decisions},
+                    resolved_decisions=merged_decisions,
                     created_at=claiming.created_at,
                 )
             else:
@@ -1415,15 +1449,15 @@ class Agent:
                     approval_request=pending_approval,
                     model_kwargs=stream_kwargs,
                 )
+                await self._await_with_run_deadline(
+                    self._save_checkpoint(pending_state, status="awaiting_approval"),
+                    run_deadline,
+                )
                 yield StreamChunk(
                     delta="",
                     finish_reason="awaiting_approval",
                     approval_request=pending_approval,
                     pending_state=pending_state,
-                )
-                await self._await_with_run_deadline(
-                    self._save_checkpoint(pending_state, status="awaiting_approval"),
-                    run_deadline,
                 )
                 return
             tool_msgs = await self._await_with_run_deadline(
