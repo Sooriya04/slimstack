@@ -93,6 +93,62 @@ class ApprovalPolicy(Protocol):
         ...
 
 
+def validate_pending_decisions(
+    pending: PendingExecution,
+    decisions: Sequence[ApprovalResponse],
+    tools: Any,
+) -> tuple[list[ToolCall], dict[str, Message], set[str], bool]:
+    """Validate approval decisions and edited arguments against registered tools."""
+    if isinstance(decisions, (str, bytes)) or not isinstance(decisions, Sequence) or not decisions:
+        raise ValueError("At least one ApprovalResponse must be provided.")
+
+    pending_by_id = {p.tool_call.id: p for p in pending.approval_request.pending_calls}
+    seen_ids: set[str] = set()
+    for resp in decisions:
+        if not isinstance(resp, ApprovalResponse):
+            raise ValueError(f"Expected ApprovalResponse, got {type(resp).__name__}.")
+        if resp.tool_call_id in pending.resolved_results:
+            raise ValueError(f"Tool call {resp.tool_call_id!r} is already resolved.")
+        if resp.tool_call_id not in pending_by_id:
+            raise ValueError(
+                f"Unknown tool_call_id {resp.tool_call_id!r} in approval decisions."
+            )
+        if resp.tool_call_id in seen_ids:
+            raise ValueError(
+                f"Duplicate approval decision for tool_call_id {resp.tool_call_id!r}."
+            )
+        seen_ids.add(resp.tool_call_id)
+
+    if any(resp.decision == "cancel" for resp in decisions):
+        return [], {}, seen_ids, True
+
+    calls_to_execute: list[ToolCall] = []
+    rejected_msgs: dict[str, Message] = {}
+    for resp in decisions:
+        orig_tc = pending_by_id[resp.tool_call_id].tool_call
+        if resp.decision == "edit":
+            registered = tools.get(orig_tc.name)
+            if registered is None:
+                raise ValueError(
+                    f"Cannot edit arguments for unregistered tool {orig_tc.name!r}."
+                )
+            validated_args = registered.validate_arguments(resp.modified_arguments)
+            calls_to_execute.append(
+                ToolCall(id=orig_tc.id, name=orig_tc.name, arguments=validated_args)
+            )
+        elif resp.decision == "approve":
+            calls_to_execute.append(orig_tc)
+        elif resp.decision == "reject":
+            reason_suffix = f" Reason: {resp.reason}" if resp.reason else ""
+            rejected_msgs[orig_tc.id] = Message(
+                role="tool",
+                content=f"Tool execution for '{orig_tc.name}' was rejected.{reason_suffix}",
+                tool_call_id=orig_tc.id,
+            )
+
+    return calls_to_execute, rejected_msgs, seen_ids, False
+
+
 from slimstack.types.engine import StreamChunk  # noqa: E402
 
 StreamChunk.model_rebuild()

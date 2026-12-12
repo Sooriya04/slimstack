@@ -10,7 +10,7 @@ Most LLM frameworks bury simple composition under deep class hierarchies, heavy 
 
 ## Planned Design
 
-- **Minimal footprint:** Only `httpx`, `pydantic`, and `pypdf` (no `langchain*` packages, no vendor SDK bloat, no mandatory telemetry servers).
+- **Minimal footprint:** Only `httpx`, `pydantic`, and `uuid6` in core (with `pypdf`, `chromadb`, `faiss-cpu`, and `qdrant-client` as optional extras — no `langchain*` packages, no vendor SDK bloat, no mandatory telemetry servers).
 - **Flat public API:** Everything imported straight from `slimstack` (`Agent`, `Model`, `Tool`, `tool`, `TextLoader`, `MarkdownLoader`, `PDFLoader`, etc.).
 - **Sync, async, and streaming:** First-class async model inference, streaming deltas, and autonomous multi-turn tool loops.
 - **OpenAI-compatible by default:** Works out of the box with local servers (Ollama, `llama.cpp`, vLLM) and hosted OpenAI-compatible endpoints.

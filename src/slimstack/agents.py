@@ -8,7 +8,9 @@ import json
 import math
 import time
 import uuid
+from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Sequence
+from contextlib import asynccontextmanager
 from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, ConfigDict
@@ -20,8 +22,9 @@ from slimstack.checkpoints import (
     CheckpointStore,
     InterruptedRunState,
     _utc_now_iso,
-    compute_tool_schema_hash,
+    build_tool_schema_hashes,
     validate_checkpoint_transition,
+    verify_checkpoint_tools,
 )
 from slimstack.context import (
     load_memory_messages,
@@ -52,6 +55,7 @@ from slimstack.hitl import (
     ApprovalResponse,
     PendingExecution,
     PendingToolCall,
+    validate_pending_decisions,
 )
 from slimstack.models import Model, ModelTimeoutError
 from slimstack.parsers.base import OutputParser, OutputParserError
@@ -243,7 +247,33 @@ class Agent:
         self.approval_policy = approval_policy
         self.checkpoint_store = checkpoint_store
         self._consumed_pauses: set[str] = set()
+        self._consumed_pause_order: deque[str] = deque()
         self._resume_locks: dict[str, asyncio.Lock] = {}
+        self._resume_lock_refs: dict[str, int] = {}
+
+    def _mark_pause_consumed(self, pause_id: str) -> None:
+        if pause_id in self._consumed_pauses:
+            return
+        if len(self._consumed_pause_order) >= 4096:
+            oldest = self._consumed_pause_order.popleft()
+            self._consumed_pauses.discard(oldest)
+        self._consumed_pauses.add(pause_id)
+        self._consumed_pause_order.append(pause_id)
+
+    @asynccontextmanager
+    async def _acquire_run_lock(self, run_id: str) -> AsyncIterator[None]:
+        lock = self._resume_locks.setdefault(run_id, asyncio.Lock())
+        self._resume_lock_refs[run_id] = self._resume_lock_refs.get(run_id, 0) + 1
+        try:
+            async with lock:
+                yield
+        finally:
+            remaining = self._resume_lock_refs.get(run_id, 1) - 1
+            if remaining <= 0:
+                self._resume_lock_refs.pop(run_id, None)
+                self._resume_locks.pop(run_id, None)
+            else:
+                self._resume_lock_refs[run_id] = remaining
 
     @property
     def available_input_tokens(self) -> int | None:
@@ -684,56 +714,7 @@ class Agent:
         """Validate decisions and edited arguments without executing tools."""
         if pending.pause_id in self._consumed_pauses:
             raise ValueError("This paused execution state has already been resolved.")
-        if isinstance(decisions, (str, bytes)) or not isinstance(decisions, Sequence) or not decisions:
-            raise ValueError("At least one ApprovalResponse must be provided.")
-
-        pending_by_id = {p.tool_call.id: p for p in pending.approval_request.pending_calls}
-        seen_ids: set[str] = set()
-        for resp in decisions:
-            if not isinstance(resp, ApprovalResponse):
-                raise ValueError(
-                    f"Expected ApprovalResponse, got {type(resp).__name__}."
-                )
-            if resp.tool_call_id in pending.resolved_results:
-                raise ValueError(f"Tool call {resp.tool_call_id!r} is already resolved.")
-            if resp.tool_call_id not in pending_by_id:
-                raise ValueError(
-                    f"Unknown tool_call_id {resp.tool_call_id!r} in approval decisions."
-                )
-            if resp.tool_call_id in seen_ids:
-                raise ValueError(
-                    f"Duplicate approval decision for tool_call_id {resp.tool_call_id!r}."
-                )
-            seen_ids.add(resp.tool_call_id)
-
-        if any(resp.decision == "cancel" for resp in decisions):
-            return [], {}, seen_ids, True
-
-        calls_to_execute: list[ToolCall] = []
-        rejected_msgs: dict[str, Message] = {}
-        for resp in decisions:
-            orig_tc = pending_by_id[resp.tool_call_id].tool_call
-            if resp.decision == "edit":
-                registered = self.tools.get(orig_tc.name)
-                if registered is None:
-                    raise ValueError(
-                        f"Cannot edit arguments for unregistered tool {orig_tc.name!r}."
-                    )
-                validated_args = registered.validate_arguments(resp.modified_arguments)
-                calls_to_execute.append(
-                    ToolCall(id=orig_tc.id, name=orig_tc.name, arguments=validated_args)
-                )
-            elif resp.decision == "approve":
-                calls_to_execute.append(orig_tc)
-            elif resp.decision == "reject":
-                reason_suffix = f" Reason: {resp.reason}" if resp.reason else ""
-                rejected_msgs[orig_tc.id] = Message(
-                    role="tool",
-                    content=f"Tool execution for '{orig_tc.name}' was rejected.{reason_suffix}",
-                    tool_call_id=orig_tc.id,
-                )
-
-        return calls_to_execute, rejected_msgs, seen_ids, False
+        return validate_pending_decisions(pending, decisions, self.tools)
 
     async def _resolve_pending_execution(
         self,
@@ -749,7 +730,7 @@ class Agent:
             self._validate_pending_decisions(pending, decisions)
         )
         if is_cancelled:
-            self._consumed_pauses.add(pending.pause_id)
+            self._mark_pause_consumed(pending.pause_id)
             return ("cancelled", None, None, None, pending.tool_executions)
 
         new_resolved = dict(pending.resolved_results)
@@ -770,7 +751,7 @@ class Agent:
             p for p in pending.approval_request.pending_calls if p.tool_call.id not in seen_ids
         ]
         if remaining_pending:
-            self._consumed_pauses.add(pending.pause_id)
+            self._mark_pause_consumed(pending.pause_id)
             next_req = ApprovalRequest(
                 run_id=pending.run_id,
                 iteration=pending.iteration,
@@ -803,7 +784,7 @@ class Agent:
             for tc, msg in zip(safe_calls, safe_msgs, strict=True):
                 new_resolved[tc.id] = msg
 
-        self._consumed_pauses.add(pending.pause_id)
+        self._mark_pause_consumed(pending.pause_id)
         ordered_msgs = [new_resolved[tc.id] for tc in assistant_calls]
         return ("resolved", None, None, ordered_msgs, new_tool_executions)
 
@@ -963,16 +944,6 @@ class Agent:
                 AgentEndEvent(run_id=run_id, iterations=progress[0], status=status)
             )
 
-    def _build_tool_schema_hashes(
-        self, pending_calls: Sequence[PendingToolCall]
-    ) -> dict[str, str]:
-        hashes: dict[str, str] = {}
-        for p in pending_calls:
-            registered = self.tools.get(p.tool_name)
-            if registered is not None:
-                hashes[p.tool_name] = compute_tool_schema_hash(registered.schema)
-        return hashes
-
     async def _save_checkpoint(
         self,
         pending: PendingExecution,
@@ -999,8 +970,8 @@ class Agent:
             tool_executions=pending.tool_executions,
             max_iterations=self.max_iterations,
             max_tool_executions=self.max_tool_executions,
-            tool_schema_hashes=self._build_tool_schema_hashes(
-                pending.approval_request.pending_calls
+            tool_schema_hashes=build_tool_schema_hashes(
+                pending.approval_request.pending_calls, self.tools
             ),
             created_at=created_at or now,
             updated_at=now,
@@ -1053,24 +1024,7 @@ class Agent:
         if checkpoint is None:
             raise CheckpointError(f"No checkpoint found for run_id={run_id!r}.")
         validate_checkpoint_transition(checkpoint.status, "resuming")
-
-        for pending_call in checkpoint.pending_calls:
-            registered = self.tools.get(pending_call.tool_name)
-            if registered is None:
-                raise CheckpointError(
-                    f"Tool {pending_call.tool_name!r} is not registered on this Agent."
-                )
-            expected_hash = checkpoint.tool_schema_hashes.get(pending_call.tool_name)
-            if expected_hash is None:
-                raise CheckpointError(
-                    f"Missing tool schema hash for {pending_call.tool_name!r} in checkpoint."
-                )
-            current_hash = compute_tool_schema_hash(registered.schema)
-            if current_hash != expected_hash:
-                raise CheckpointError(
-                    f"Tool schema for {pending_call.tool_name!r} has changed "
-                    "since checkpoint was created."
-                )
+        verify_checkpoint_tools(checkpoint, self.tools)
 
         req = ApprovalRequest(
             run_id=checkpoint.run_id,
@@ -1123,8 +1077,7 @@ class Agent:
         callbacks: Sequence[CallbackLike] | None = None,
     ) -> AgentResult:
         """Load a durable checkpoint by run_id, validate tools, and resume execution."""
-        lock = self._resume_locks.setdefault(run_id, asyncio.Lock())
-        async with lock:
+        async with self._acquire_run_lock(run_id):
             claiming, pending = await self._load_and_claim_checkpoint(run_id, decisions)
             try:
                 result = await self.resume(pending, decisions, callbacks=callbacks)
@@ -1169,13 +1122,16 @@ class Agent:
         callbacks: Sequence[CallbackLike] | None = None,
     ) -> AsyncIterator[StreamChunk]:
         """Load a durable checkpoint by run_id and stream resumed execution."""
-        lock = self._resume_locks.setdefault(run_id, asyncio.Lock())
-        async with lock:
+        async with self._acquire_run_lock(run_id):
             claiming, pending = await self._load_and_claim_checkpoint(run_id, decisions)
             last_chunk: StreamChunk | None = None
+            stream_state: dict[str, Any] = {}
             try:
-                async for chunk in self.astream_resume(
-                    pending, decisions, callbacks=callbacks
+                async for chunk in self._astream_resume_with_state(
+                    pending,
+                    decisions,
+                    callbacks=callbacks,
+                    final_state=stream_state,
                 ):
                     last_chunk = chunk
                     yield chunk
@@ -1187,7 +1143,11 @@ class Agent:
                 raise
 
             if last_chunk is not None and last_chunk.finish_reason == "cancelled":
-                await self._update_terminal_checkpoint(claiming, "cancelled")
+                await self._update_terminal_checkpoint(
+                    claiming,
+                    "cancelled",
+                    tool_executions=stream_state.get("tool_executions"),
+                )
             elif (
                 last_chunk is not None
                 and last_chunk.finish_reason == "awaiting_approval"
@@ -1204,7 +1164,12 @@ class Agent:
                     created_at=claiming.created_at,
                 )
             else:
-                await self._update_terminal_checkpoint(claiming, "completed")
+                await self._update_terminal_checkpoint(
+                    claiming,
+                    "completed",
+                    messages=stream_state.get("messages"),
+                    tool_executions=stream_state.get("tool_executions"),
+                )
 
     async def resume(
         self,
@@ -1315,6 +1280,7 @@ class Agent:
         progress: list[int],
         tool_executions: int,
         kwargs: dict[str, Any],
+        final_state: dict[str, Any] | None = None,
     ) -> AsyncIterator[StreamChunk]:
         while progress[0] < self.max_iterations:
             progress[0] += 1
@@ -1430,6 +1396,9 @@ class Agent:
                 await self._await_with_run_deadline(
                     persist_memory_turn(self.memory, turn_messages), run_deadline
                 )
+                if final_state is not None:
+                    final_state["messages"] = tuple(history)
+                    final_state["tool_executions"] = tool_executions
                 return
 
             self._check_tool_execution_budget(tool_executions, tool_calls)
@@ -1474,6 +1443,9 @@ class Agent:
         await self._await_with_run_deadline(
             persist_memory_turn(self.memory, turn_messages), run_deadline
         )
+        if final_state is not None:
+            final_state["messages"] = tuple(history)
+            final_state["tool_executions"] = tool_executions
 
     async def astream(
         self,
@@ -1538,6 +1510,19 @@ class Agent:
         callbacks: Sequence[CallbackLike] | None = None,
     ) -> AsyncIterator[StreamChunk]:
         """Resume a paused streaming Agent execution with human approval decisions."""
+        async for chunk in self._astream_resume_with_state(
+            state, decisions, callbacks=callbacks
+        ):
+            yield chunk
+
+    async def _astream_resume_with_state(
+        self,
+        state: AgentResult | PendingExecution,
+        decisions: Sequence[ApprovalResponse],
+        *,
+        callbacks: Sequence[CallbackLike] | None = None,
+        final_state: dict[str, Any] | None = None,
+    ) -> AsyncIterator[StreamChunk]:
         pending = self._extract_pending_execution(state)
         loop = asyncio.get_running_loop()
         run_deadline = self._resolve_run_deadline()
@@ -1556,6 +1541,8 @@ class Agent:
                 run_deadline,
             )
             if outcome == "cancelled":
+                if final_state is not None:
+                    final_state["tool_executions"] = new_tool_executions
                 yield StreamChunk(delta="", finish_reason="cancelled")
                 status = "cancelled"
                 return
@@ -1581,6 +1568,7 @@ class Agent:
                 progress=progress,
                 tool_executions=new_tool_executions,
                 kwargs=dict(pending.model_kwargs),
+                final_state=final_state,
             )
             try:
                 async for chunk in inner:

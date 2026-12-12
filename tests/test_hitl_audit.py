@@ -22,6 +22,8 @@ from slimstack import (
     ToolError,
     tool,
 )
+from slimstack.memory.entity import EntityMemory
+from slimstack.memory.knowledge_graph import KnowledgeGraphMemory
 from slimstack.types.messages import Message, ToolCall
 
 
@@ -311,3 +313,66 @@ async def test_cancellation_during_checkpoint_resume_transitions_to_cancelled() 
 
     loaded = await store.load(run_id)
     assert loaded is not None and loaded.status == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_astream_resume_from_checkpoint_persists_final_messages_and_cleans_lock() -> None:
+    @tool(requires_approval=True)
+    def op(x: str) -> str:
+        return f"done:{x}"
+
+    store = InMemoryCheckpointStore()
+    stream_pause = {
+        "choices": [
+            {
+                "delta": {
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "id": "c1",
+                            "function": {"name": "op", "arguments": '{"x": "1"}'},
+                        }
+                    ]
+                },
+                "finish_reason": "tool_calls",
+            }
+        ]
+    }
+    stream_done = {
+        "choices": [
+            {"delta": {"content": "Finished"}, "finish_reason": "stop"}
+        ]
+    }
+    agent = Agent(
+        model=_mock_model([stream_pause, stream_done]),
+        tools=[op],
+        checkpoint_store=store,
+    )
+    paused = [c async for c in agent.astream("Go")]
+    run_id = paused[-1].approval_request.run_id  # type: ignore[union-attr]
+
+    resumed = [
+        c
+        async for c in agent.astream_resume_from_checkpoint(
+            run_id, [ApprovalResponse(tool_call_id="c1", decision="approve")]
+        )
+    ]
+    assert "".join(c.delta for c in resumed) == "Finished"
+    loaded = await store.load(run_id)
+    assert loaded is not None and loaded.status == "completed"
+    assert loaded.tool_executions == 1
+    assert loaded.messages[-1].content == "Finished"
+    assert run_id not in agent._resume_locks
+    assert run_id not in agent._resume_lock_refs
+
+
+def test_memory_extractors_parse_single_line_fenced_json() -> None:
+    entities = EntityMemory._parse_extracted(
+        '```json [{"name": "Alice", "entity_type": "person", "facts": "Engineer"}]```'
+    )
+    assert entities == [{"name": "Alice", "entity_type": "person", "facts": "Engineer"}]
+
+    triples = KnowledgeGraphMemory._parse_triples(
+        '```json [{"subject": "Alice", "predicate": "works_on", "object": "SlimStack"}]```'
+    )
+    assert triples == [("Alice", "works_on", "SlimStack")]

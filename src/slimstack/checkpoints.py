@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -57,6 +58,39 @@ def compute_tool_schema_hash(schema: dict[str, Any]) -> str:
     """Compute a deterministic SHA-256 hash of a tool's JSON schema."""
     canonical = json.dumps(schema, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def build_tool_schema_hashes(
+    pending_calls: Sequence[PendingToolCall],
+    tools: Any,
+) -> dict[str, str]:
+    """Compute schema hashes for all registered tools in a pending batch."""
+    hashes: dict[str, str] = {}
+    for p in pending_calls:
+        registered = tools.get(p.tool_name)
+        if registered is not None:
+            hashes[p.tool_name] = compute_tool_schema_hash(registered.schema)
+    return hashes
+
+
+def verify_checkpoint_tools(checkpoint: InterruptedRunState, tools: Any) -> None:
+    """Verify every pending tool in a checkpoint is registered and schema-compatible."""
+    for pending_call in checkpoint.pending_calls:
+        registered = tools.get(pending_call.tool_name)
+        if registered is None:
+            raise CheckpointError(
+                f"Tool {pending_call.tool_name!r} is not registered on this Agent."
+            )
+        expected_hash = checkpoint.tool_schema_hashes.get(pending_call.tool_name)
+        if expected_hash is None:
+            raise CheckpointError(
+                f"Missing tool schema hash for {pending_call.tool_name!r} in checkpoint."
+            )
+        if compute_tool_schema_hash(registered.schema) != expected_hash:
+            raise CheckpointError(
+                f"Tool schema for {pending_call.tool_name!r} has changed "
+                "since checkpoint was created."
+            )
 
 
 def _utc_now_iso() -> str:

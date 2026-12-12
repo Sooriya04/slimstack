@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from slimstack.memory.long_term import LongTermMemory
 from slimstack.models import Model
+from slimstack.parsers.base import _unwrap_fence
 from slimstack.types.messages import Message
 
 _ENTITY_KIND = "entity"
@@ -65,11 +66,7 @@ class EntityMemory:
     def _parse_extracted(raw: str | None) -> list[dict[str, str]]:
         if not raw or not raw.strip():
             return []
-        text = raw.strip()
-        if text.startswith("```"):
-            lines = text.splitlines()
-            if len(lines) >= 3:
-                text = "\n".join(lines[1:-1]).strip()
+        text = _unwrap_fence(raw, "json") or raw.strip()
         try:
             data = json.loads(text)
         except json.JSONDecodeError:
