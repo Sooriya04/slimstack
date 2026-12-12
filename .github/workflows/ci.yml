@@ -6,12 +6,19 @@ on:
   pull_request:
     branches: [main, dev]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  check:
-    runs-on: ubuntu-latest
+  test:
+    name: Test (${{ matrix.os }}, py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ["3.11", "3.13"]
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.10", "3.11", "3.13"]
 
     steps:
       - uses: actions/checkout@v4
@@ -20,15 +27,51 @@ jobs:
         uses: astral-sh/setup-uv@v5
         with:
           python-version: ${{ matrix.python-version }}
+          enable-cache: true
 
       - name: Install dependencies
         run: uv sync --extra pdf
 
-      - name: Run tests
+      - name: Run test suite
         run: uv run pytest
 
       - name: Verify bytecode compilation
         run: uv run python -m compileall -q src/slimstack tests
+
+  extras:
+    name: Optional Extras (ubuntu-latest, py3.12)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install all extras
+        run: uv sync --all-extras
+
+      - name: Run optional adapter tests
+        run: uv run pytest tests/test_chroma_vectorstore.py tests/test_faiss_vectorstore.py tests/test_qdrant_vectorstore.py tests/loaders/test_pdf.py
+
+  build:
+    name: Lint & Package Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Check critical lint rules
+        run: uvx ruff check src/slimstack --select E9,F63,F7,F82
 
       - name: Build and verify package metadata
         run: |
