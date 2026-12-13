@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import uuid
@@ -52,6 +53,31 @@ def validate_checkpoint_transition(
     if target not in allowed:
         raise CheckpointError(
             f"Invalid checkpoint state transition: {current!r} -> {target!r}."
+        )
+
+
+VALID_AGENT_STATE_TRANSITIONS: dict[CheckpointStatus, frozenset[CheckpointStatus]] = {
+    "running": frozenset({"running", "awaiting_approval", "completed", "cancelled", "failed"}),
+    "awaiting_approval": frozenset({"resuming", "cancelled", "failed"}),
+    "resuming": frozenset(
+        {"running", "awaiting_approval", "completed", "rejected", "cancelled", "failed"}
+    ),
+    "completed": frozenset({"running", "resuming"}),
+    "rejected": frozenset({"running", "resuming"}),
+    "cancelled": frozenset({"running", "resuming"}),
+    "failed": frozenset({"running", "resuming"}),
+}
+
+
+def validate_agent_state_transition(
+    current: CheckpointStatus,
+    target: CheckpointStatus,
+) -> None:
+    """Validate an AgentState status transition."""
+    allowed = VALID_AGENT_STATE_TRANSITIONS.get(current, frozenset())
+    if target not in allowed:
+        raise CheckpointError(
+            f"Invalid AgentState transition: {current!r} -> {target!r}."
         )
 
 
@@ -115,6 +141,8 @@ class AgentState(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
+    checkpoint_version: int = CHECKPOINT_VERSION
+    sequence: int = Field(default=0, ge=0)
     run_id: str = Field(default_factory=lambda: uuid.uuid4().hex, min_length=1)
     status: CheckpointStatus = "running"
     iteration: int = Field(default=0, ge=0)
@@ -126,7 +154,9 @@ class AgentState(BaseModel):
     created_at: str = Field(default_factory=_utc_now_iso)
     updated_at: str = Field(default_factory=_utc_now_iso)
 
-    @field_validator("iteration", "tool_executions", mode="before")
+    @field_validator(
+        "checkpoint_version", "sequence", "iteration", "tool_executions", mode="before"
+    )
     @classmethod
     def _reject_bool_counts(cls, value: Any) -> Any:
         if isinstance(value, bool):
@@ -178,6 +208,11 @@ class AgentState(BaseModel):
                 f"Tool calls cannot be both pending and completed: {sorted(overlap)}."
             )
 
+        if self.checkpoint_version != CHECKPOINT_VERSION:
+            raise CheckpointError(
+                f"Unsupported checkpoint_version {self.checkpoint_version}; "
+                f"expected {CHECKPOINT_VERSION}."
+            )
         if self.status == "awaiting_approval" and not self.pending_tool_calls:
             raise ValueError(
                 "AgentState with status='awaiting_approval' must have pending_tool_calls."
@@ -250,18 +285,30 @@ class CheckpointStore(Protocol):
         """Delete a checkpoint by run_id, returning True if it existed."""
         ...
 
+    async def save_state(self, state: AgentState) -> None:
+        """Persist or update an AgentState checkpoint."""
+        ...
+
+    async def load_state(self, run_id: str) -> AgentState | None:
+        """Load an AgentState checkpoint by run_id, or return None if not found."""
+        ...
+
 
 class InMemoryCheckpointStore:
     """In-memory JSON-serialized CheckpointStore for testing and single-process use."""
 
     def __init__(self) -> None:
         self._data: dict[str, str] = {}
+        self._states: dict[str, str] = {}
+        self._lock = asyncio.Lock()
 
     async def save(self, checkpoint: InterruptedRunState) -> None:
-        self._data[checkpoint.run_id] = checkpoint.model_dump_json()
+        async with self._lock:
+            self._data[checkpoint.run_id] = checkpoint.model_dump_json()
 
     async def load(self, run_id: str) -> InterruptedRunState | None:
-        raw = self._data.get(run_id)
+        async with self._lock:
+            raw = self._data.get(run_id)
         if raw is None:
             return None
         try:
@@ -272,4 +319,46 @@ class InMemoryCheckpointStore:
             ) from exc
 
     async def delete(self, run_id: str) -> bool:
-        return self._data.pop(run_id, None) is not None
+        async with self._lock:
+            removed_hitl = self._data.pop(run_id, None) is not None
+            removed_state = self._states.pop(run_id, None) is not None
+            return removed_hitl or removed_state
+
+    async def save_state(self, state: AgentState) -> None:
+        if state.checkpoint_version != CHECKPOINT_VERSION:
+            raise CheckpointError(
+                f"Unsupported checkpoint_version {state.checkpoint_version}; "
+                f"expected {CHECKPOINT_VERSION}."
+            )
+        async with self._lock:
+            raw = self._states.get(state.run_id)
+            if raw is not None:
+                try:
+                    existing = AgentState.model_validate_json(raw)
+                except CheckpointError:
+                    raise
+                except Exception as exc:
+                    raise CheckpointError(
+                        f"Failed to deserialize AgentState for run_id={state.run_id!r}: {exc}"
+                    ) from exc
+                if state.sequence <= existing.sequence:
+                    raise CheckpointError(
+                        f"Stale checkpoint sequence {state.sequence} <= {existing.sequence} "
+                        f"for run_id={state.run_id!r}."
+                    )
+                validate_agent_state_transition(existing.status, state.status)
+            self._states[state.run_id] = state.model_dump_json()
+
+    async def load_state(self, run_id: str) -> AgentState | None:
+        async with self._lock:
+            raw = self._states.get(run_id)
+        if raw is None:
+            return None
+        try:
+            return AgentState.model_validate_json(raw)
+        except CheckpointError:
+            raise
+        except Exception as exc:
+            raise CheckpointError(
+                f"Failed to deserialize AgentState for run_id={run_id!r}: {exc}"
+            ) from exc

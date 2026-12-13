@@ -243,7 +243,13 @@ class Agent:
         )
         if approval_policy is not None and not isinstance(approval_policy, ApprovalPolicy):
             raise TypeError("approval_policy must implement ApprovalPolicy or be None.")
-        if checkpoint_store is not None and not isinstance(checkpoint_store, CheckpointStore):
+        if checkpoint_store is not None and not (
+            isinstance(checkpoint_store, CheckpointStore)
+            or all(
+                callable(getattr(checkpoint_store, m, None))
+                for m in ("save", "load", "delete")
+            )
+        ):
             raise TypeError("checkpoint_store must implement CheckpointStore or be None.")
         self.approval_policy = approval_policy
         self.checkpoint_store = checkpoint_store
@@ -801,6 +807,9 @@ class Agent:
         tool_executions: int,
         last_response: ModelResponse | None,
         kwargs: dict[str, Any],
+        seq: list[int] | None = None,
+        created_at: str | None = None,
+        state_ctx: dict[str, Any] | None = None,
     ) -> AgentResult:
         while progress[0] < self.max_iterations:
             progress[0] += 1
@@ -812,6 +821,22 @@ class Agent:
                 tool_schemas,
                 fallback_history=[*fallback_base, *fallback_added],
             )
+            if seq is not None and created_at is not None:
+                if state_ctx is not None:
+                    state_ctx["pending_tool_calls"] = ()
+                    state_ctx["tool_executions"] = tool_executions
+                await self._save_state_checkpoint(
+                    run_id=run_id,
+                    seq=seq,
+                    created_at=created_at,
+                    status="running",
+                    iteration=iteration,
+                    messages=history,
+                    turn_messages=turn_messages,
+                    pending_tool_calls=(),
+                    completed_tool_results=(),
+                    tool_executions=tool_executions,
+                )
 
             model_kwargs = self._build_model_kwargs(kwargs)
             last_response = await self._call_model_turn(
@@ -850,11 +875,28 @@ class Agent:
                     output_corrections=output_corrections,
                 )
 
+            tool_calls = last_response.message.tool_calls
+            if seq is not None and created_at is not None:
+                if state_ctx is not None:
+                    state_ctx["pending_tool_calls"] = tuple(tool_calls)
+                await self._save_state_checkpoint(
+                    run_id=run_id,
+                    seq=seq,
+                    created_at=created_at,
+                    status="running",
+                    iteration=iteration,
+                    messages=history,
+                    turn_messages=turn_messages,
+                    pending_tool_calls=tool_calls,
+                    completed_tool_results=(),
+                    tool_executions=tool_executions,
+                )
+
             self._check_tool_execution_budget(
-                tool_executions, last_response.message.tool_calls
+                tool_executions, tool_calls
             )
             pending_approval = await self._evaluate_approval(
-                last_response.message.tool_calls,
+                tool_calls,
                 run_id=run_id,
                 iteration=iteration,
             )
@@ -871,6 +913,8 @@ class Agent:
                     model_kwargs=model_kwargs,
                 )
                 await self._save_checkpoint(pending_state, status="awaiting_approval")
+                if state_ctx is not None:
+                    state_ctx["awaiting_approval"] = True
                 return AgentResult(
                     response=last_response,
                     messages=tuple(history),
@@ -883,7 +927,7 @@ class Agent:
                 )
 
             tool_msgs = await self._execute_tool_calls(
-                last_response.message.tool_calls,
+                tool_calls,
                 iteration=iteration,
                 run_id=run_id,
             )
@@ -891,6 +935,25 @@ class Agent:
             history.extend(tool_msgs)
             turn_messages.extend(tool_msgs)
             fallback_added.extend(tool_msgs)
+            if seq is not None and created_at is not None:
+                if state_ctx is not None:
+                    state_ctx["pending_tool_calls"] = ()
+                    state_ctx["tool_executions"] = tool_executions
+                await self._save_state_checkpoint(
+                    run_id=run_id,
+                    seq=seq,
+                    created_at=created_at,
+                    status="running",
+                    iteration=iteration,
+                    messages=history,
+                    turn_messages=turn_messages,
+                    pending_tool_calls=(),
+                    completed_tool_results=tuple(
+                        (tc.id, msg)
+                        for tc, msg in zip(tool_calls, tool_msgs, strict=True)
+                    ),
+                    tool_executions=tool_executions,
+                )
 
         assert last_response is not None
         if self.raise_on_max_iterations:
@@ -911,6 +974,15 @@ class Agent:
         **kwargs: Any,
     ) -> AgentResult:
         run_id = uuid.uuid4().hex
+        created_at = _utc_now_iso()
+        seq = [0]
+        state_ctx: dict[str, Any] = {
+            "history": [],
+            "turn_messages": [],
+            "pending_tool_calls": (),
+            "tool_executions": 0,
+            "awaiting_approval": False,
+        }
         await _aemit_event(
             AgentStartEvent(
                 run_id=run_id,
@@ -924,6 +996,8 @@ class Agent:
             history, fallback_base, turn_messages = await self._init_run_history(
                 input_or_messages
             )
+            state_ctx["history"] = history
+            state_ctx["turn_messages"] = turn_messages
             result = await self._run_turns(
                 run_id=run_id,
                 history=history,
@@ -934,11 +1008,68 @@ class Agent:
                 tool_executions=0,
                 last_response=None,
                 kwargs=kwargs,
+                seq=seq,
+                created_at=created_at,
+                state_ctx=state_ctx,
+            )
+            terminal_status: CheckpointStatus = (
+                "awaiting_approval" if state_ctx["awaiting_approval"] else "completed"
+            )
+            await self._save_state_checkpoint(
+                run_id=run_id,
+                seq=seq,
+                created_at=created_at,
+                status=terminal_status,
+                iteration=result.iterations,
+                messages=result.messages,
+                turn_messages=turn_messages,
+                pending_tool_calls=(
+                    state_ctx["pending_tool_calls"]
+                    if terminal_status == "awaiting_approval"
+                    else ()
+                ),
+                completed_tool_results=(),
+                tool_executions=result.tool_executions,
             )
             status = "completed"
             return result
         except asyncio.CancelledError:
             status = "cancelled"
+            try:
+                await asyncio.shield(
+                    self._save_state_checkpoint(
+                        run_id=run_id,
+                        seq=seq,
+                        created_at=created_at,
+                        status="cancelled",
+                        iteration=progress[0],
+                        messages=state_ctx["history"],
+                        turn_messages=state_ctx["turn_messages"],
+                        pending_tool_calls=state_ctx["pending_tool_calls"],
+                        completed_tool_results=(),
+                        tool_executions=state_ctx["tool_executions"],
+                    )
+                )
+            except Exception:
+                pass
+            raise
+        except Exception:
+            status = "failed"
+            try:
+                await self._save_state_checkpoint(
+                    run_id=run_id,
+                    seq=seq,
+                    created_at=created_at,
+                    status="failed",
+                    iteration=progress[0],
+                    messages=state_ctx["history"],
+                    turn_messages=state_ctx["turn_messages"],
+                    pending_tool_calls=state_ctx["pending_tool_calls"],
+                    completed_tool_results=(),
+                    tool_executions=state_ctx["tool_executions"],
+                )
+            except Exception:
+                pass
             raise
         finally:
             await _aemit_event(
@@ -953,6 +1084,7 @@ class Agent:
         iteration: int,
         messages: Sequence[Message],
         turn_messages: Sequence[Message],
+        sequence: int = 0,
         pending_tool_calls: Sequence[ToolCall] = (),
         completed_tool_results: Sequence[tuple[str, Message]] | Mapping[str, Message] = (),
         tool_executions: int = 0,
@@ -962,6 +1094,7 @@ class Agent:
         now = _utc_now_iso()
         return AgentState(
             run_id=run_id,
+            sequence=sequence,
             status=status,
             iteration=iteration,
             messages=tuple(messages),
@@ -972,6 +1105,50 @@ class Agent:
             created_at=created_at or now,
             updated_at=now,
         )
+
+    async def _save_state_checkpoint(
+        self,
+        *,
+        run_id: str,
+        seq: list[int],
+        created_at: str,
+        status: CheckpointStatus,
+        iteration: int,
+        messages: Sequence[Message],
+        turn_messages: Sequence[Message],
+        pending_tool_calls: Sequence[ToolCall] = (),
+        completed_tool_results: Sequence[tuple[str, Message]] | Mapping[str, Message] = (),
+        tool_executions: int = 0,
+    ) -> AgentState | None:
+        if self.checkpoint_store is None:
+            return None
+        save_state = getattr(self.checkpoint_store, "save_state", None)
+        if not callable(save_state):
+            return None
+        seq[0] += 1
+        state = self._build_agent_state(
+            run_id=run_id,
+            sequence=seq[0],
+            status=status,
+            iteration=iteration,
+            messages=messages,
+            turn_messages=turn_messages,
+            pending_tool_calls=pending_tool_calls,
+            completed_tool_results=completed_tool_results,
+            tool_executions=tool_executions,
+            created_at=created_at,
+        )
+        await save_state(state)
+        return state
+
+    async def load_checkpoint(self, run_id: str) -> AgentState | None:
+        """Load a saved AgentState checkpoint by run_id without executing tools."""
+        if self.checkpoint_store is None:
+            return None
+        load_state = getattr(self.checkpoint_store, "load_state", None)
+        if not callable(load_state):
+            return None
+        return await load_state(run_id)
 
     async def _save_checkpoint(
         self,
@@ -1310,6 +1487,9 @@ class Agent:
         tool_executions: int,
         kwargs: dict[str, Any],
         final_state: dict[str, Any] | None = None,
+        seq: list[int] | None = None,
+        created_at: str | None = None,
+        state_ctx: dict[str, Any] | None = None,
     ) -> AsyncIterator[StreamChunk]:
         while progress[0] < self.max_iterations:
             progress[0] += 1
@@ -1321,6 +1501,25 @@ class Agent:
                 tool_schemas,
                 fallback_history=[*fallback_base, *fallback_added],
             )
+            if seq is not None and created_at is not None:
+                if state_ctx is not None:
+                    state_ctx["pending_tool_calls"] = ()
+                    state_ctx["tool_executions"] = tool_executions
+                await self._await_with_run_deadline(
+                    self._save_state_checkpoint(
+                        run_id=run_id,
+                        seq=seq,
+                        created_at=created_at,
+                        status="running",
+                        iteration=iteration,
+                        messages=history,
+                        turn_messages=turn_messages,
+                        pending_tool_calls=(),
+                        completed_tool_results=(),
+                        tool_executions=tool_executions,
+                    ),
+                    run_deadline,
+                )
 
             text_parts: list[str] = []
             tc_accum: dict[int, dict[str, Any]] = {}
@@ -1430,6 +1629,25 @@ class Agent:
                     final_state["tool_executions"] = tool_executions
                 return
 
+            if seq is not None and created_at is not None:
+                if state_ctx is not None:
+                    state_ctx["pending_tool_calls"] = tuple(tool_calls)
+                await self._await_with_run_deadline(
+                    self._save_state_checkpoint(
+                        run_id=run_id,
+                        seq=seq,
+                        created_at=created_at,
+                        status="running",
+                        iteration=iteration,
+                        messages=history,
+                        turn_messages=turn_messages,
+                        pending_tool_calls=tool_calls,
+                        completed_tool_results=(),
+                        tool_executions=tool_executions,
+                    ),
+                    run_deadline,
+                )
+
             self._check_tool_execution_budget(tool_executions, tool_calls)
             pending_approval = await self._await_with_run_deadline(
                 self._evaluate_approval(tool_calls, run_id=run_id, iteration=iteration),
@@ -1451,6 +1669,8 @@ class Agent:
                     self._save_checkpoint(pending_state, status="awaiting_approval"),
                     run_deadline,
                 )
+                if state_ctx is not None:
+                    state_ctx["awaiting_approval"] = True
                 yield StreamChunk(
                     delta="",
                     finish_reason="awaiting_approval",
@@ -1466,6 +1686,28 @@ class Agent:
             history.extend(tool_msgs)
             turn_messages.extend(tool_msgs)
             fallback_added.extend(tool_msgs)
+            if seq is not None and created_at is not None:
+                if state_ctx is not None:
+                    state_ctx["pending_tool_calls"] = ()
+                    state_ctx["tool_executions"] = tool_executions
+                await self._await_with_run_deadline(
+                    self._save_state_checkpoint(
+                        run_id=run_id,
+                        seq=seq,
+                        created_at=created_at,
+                        status="running",
+                        iteration=iteration,
+                        messages=history,
+                        turn_messages=turn_messages,
+                        pending_tool_calls=(),
+                        completed_tool_results=tuple(
+                            (tc.id, msg)
+                            for tc, msg in zip(tool_calls, tool_msgs, strict=True)
+                        ),
+                        tool_executions=tool_executions,
+                    ),
+                    run_deadline,
+                )
 
         if self.raise_on_max_iterations:
             raise MaxIterationsError(self.max_iterations)
@@ -1487,6 +1729,15 @@ class Agent:
         loop = asyncio.get_running_loop()
         run_deadline = self._resolve_run_deadline()
         run_id = uuid.uuid4().hex
+        created_at = _utc_now_iso()
+        seq = [0]
+        state_ctx: dict[str, Any] = {
+            "history": [],
+            "turn_messages": [],
+            "pending_tool_calls": (),
+            "tool_executions": 0,
+            "awaiting_approval": False,
+        }
         token = _callback_handlers.set(self._scoped_callbacks(callbacks))
 
         progress = [0]
@@ -1502,6 +1753,8 @@ class Agent:
             history, fallback_base, turn_messages = await self._await_with_run_deadline(
                 self._init_run_history(input_or_messages), run_deadline
             )
+            state_ctx["history"] = history
+            state_ctx["turn_messages"] = turn_messages
             inner = self._stream_turns(
                 run_id=run_id,
                 loop=loop,
@@ -1513,15 +1766,75 @@ class Agent:
                 progress=progress,
                 tool_executions=0,
                 kwargs=kwargs,
+                seq=seq,
+                created_at=created_at,
+                state_ctx=state_ctx,
             )
             try:
                 async for chunk in inner:
                     yield chunk
             finally:
                 await inner.aclose()
+            terminal_status: CheckpointStatus = (
+                "awaiting_approval" if state_ctx["awaiting_approval"] else "completed"
+            )
+            await self._await_with_run_deadline(
+                self._save_state_checkpoint(
+                    run_id=run_id,
+                    seq=seq,
+                    created_at=created_at,
+                    status=terminal_status,
+                    iteration=progress[0],
+                    messages=history,
+                    turn_messages=turn_messages,
+                    pending_tool_calls=(
+                        state_ctx["pending_tool_calls"]
+                        if terminal_status == "awaiting_approval"
+                        else ()
+                    ),
+                    completed_tool_results=(),
+                    tool_executions=state_ctx["tool_executions"],
+                ),
+                run_deadline,
+            )
             status = "completed"
         except (asyncio.CancelledError, GeneratorExit):
             status = "cancelled"
+            try:
+                await asyncio.shield(
+                    self._save_state_checkpoint(
+                        run_id=run_id,
+                        seq=seq,
+                        created_at=created_at,
+                        status="cancelled",
+                        iteration=progress[0],
+                        messages=state_ctx["history"],
+                        turn_messages=state_ctx["turn_messages"],
+                        pending_tool_calls=state_ctx["pending_tool_calls"],
+                        completed_tool_results=(),
+                        tool_executions=state_ctx["tool_executions"],
+                    )
+                )
+            except Exception:
+                pass
+            raise
+        except Exception:
+            status = "failed"
+            try:
+                await self._save_state_checkpoint(
+                    run_id=run_id,
+                    seq=seq,
+                    created_at=created_at,
+                    status="failed",
+                    iteration=progress[0],
+                    messages=state_ctx["history"],
+                    turn_messages=state_ctx["turn_messages"],
+                    pending_tool_calls=state_ctx["pending_tool_calls"],
+                    completed_tool_results=(),
+                    tool_executions=state_ctx["tool_executions"],
+                )
+            except Exception:
+                pass
             raise
         finally:
             try:
