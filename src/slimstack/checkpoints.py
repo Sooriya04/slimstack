@@ -382,7 +382,7 @@ class JSONLCheckpointStore:
       ``CheckpointError`` rather than being silently discarded.
     """
 
-    def __init__(self, directory: str | Path) -> None:
+    def __init__(self, directory: str | Path = "./checkpoints") -> None:
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
         self._agent_file = self.directory / "agent_states.jsonl"
@@ -561,7 +561,7 @@ class SQLiteCheckpointStore:
       (with at-least-once semantics for external tools).
     """
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(self, path: str | Path = "./checkpoints.db") -> None:
         self._is_memory = str(path) == ":memory:"
         if self._is_memory:
             self.path: Path | str = ":memory:"

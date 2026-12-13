@@ -93,6 +93,14 @@ def test_public_exports() -> None:
 
 
 @pytest.mark.asyncio
+async def test_sqlite_default_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    async with SQLiteCheckpointStore() as store:
+        assert store.path == Path("./checkpoints.db")
+        assert (tmp_path / "checkpoints.db").exists()
+
+
+@pytest.mark.asyncio
 async def test_sqlite_directory_creation_round_trips_and_restart(tmp_path: Path) -> None:
     db_path = tmp_path / "nested" / "data" / "checkpoints.db"
     tc = ToolCall(id="c1", name="echo", arguments={"msg": "hi"})

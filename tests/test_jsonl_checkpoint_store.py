@@ -85,6 +85,13 @@ def _mock_model(responses: list[httpx.Response]) -> Model:
     )
 
 
+def test_public_default_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    store = JSONLCheckpointStore()
+    assert store.directory == Path("./checkpoints")
+    assert (tmp_path / "checkpoints").is_dir()
+
+
 @pytest.mark.asyncio
 async def test_jsonl_directory_creation_and_round_trips(tmp_path: Path) -> None:
     target_dir = tmp_path / "nested" / "checkpoints"
