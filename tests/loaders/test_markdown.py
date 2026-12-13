@@ -18,7 +18,7 @@ def test_markdown_loader_inherits_text_loader() -> None:
 def test_markdown_loader_lazy_load_vs_load(tmp_path: Path) -> None:
     md_file = tmp_path / "sample.md"
     content = "# Heading 1\n\nContent here."
-    md_file.write_text(content, encoding="utf-8")
+    md_file.write_text(content, encoding="utf-8", newline="\n")
 
     loader = MarkdownLoader()
     gen = loader.lazy_load(md_file)
@@ -81,7 +81,7 @@ def test_markdown_loader_preserves_frontmatter_verbatim(tmp_path: Path) -> None:
         "# Content Title\n\n"
         "Article body text."
     )
-    md_file.write_text(content, encoding="utf-8")
+    md_file.write_text(content, encoding="utf-8", newline="\n")
 
     loader = MarkdownLoader()
     docs = loader.load(md_file)
@@ -115,7 +115,7 @@ def test_markdown_loader_preserves_markdown_syntax_and_code_blocks(tmp_path: Pat
         "> Blockquote text\n\n"
         "Visit [Google](https://google.com) or check `inline_code()`.\n"
     )
-    md_file.write_text(content, encoding="utf-8")
+    md_file.write_text(content, encoding="utf-8", newline="\n")
 
     loader = MarkdownLoader()
     docs = loader.load(md_file)
@@ -128,7 +128,7 @@ def test_markdown_loader_preserves_markdown_syntax_and_code_blocks(tmp_path: Pat
 def test_markdown_loader_preserves_blank_lines(tmp_path: Path) -> None:
     md_file = tmp_path / "spacing.md"
     content = "# Title\n\n\n\nParagraph after 3 blank lines.\n\n\n"
-    md_file.write_text(content, encoding="utf-8")
+    md_file.write_text(content, encoding="utf-8", newline="\n")
 
     loader = MarkdownLoader()
     docs = loader.load(md_file)
@@ -154,7 +154,7 @@ def test_markdown_loader_utf8_bom_removal(tmp_path: Path) -> None:
 
 def test_markdown_loader_empty_file(tmp_path: Path) -> None:
     md_file = tmp_path / "empty.md"
-    md_file.write_text("", encoding="utf-8")
+    md_file.write_text("", encoding="utf-8", newline="\n")
 
     loader = MarkdownLoader()
     docs = loader.load(md_file)
@@ -166,7 +166,7 @@ def test_markdown_loader_empty_file(tmp_path: Path) -> None:
 
 def test_markdown_loader_max_bytes_protection(tmp_path: Path) -> None:
     md_file = tmp_path / "sized.md"
-    md_file.write_text("# Title\n" + ("x" * 200), encoding="utf-8")
+    md_file.write_text("# Title\n" + ("x" * 200), encoding="utf-8", newline="\n")
 
     # Under limit succeeds
     docs = MarkdownLoader(max_bytes=1000).load(md_file)
