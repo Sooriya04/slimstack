@@ -35,9 +35,11 @@ from slimstack.checkpoints import (
     CheckpointStatus,
     CheckpointStore,
     CheckpointSummary,
+    CleanupResult,
     InMemoryCheckpointStore,
     InterruptedRunState,
     JSONLCheckpointStore,
+    RetentionPolicy,
     SQLiteCheckpointStore,
 )
 from slimstack.chunkers import Chunker, MarkdownChunker, RecursiveTextChunker
@@ -126,6 +128,7 @@ __all__ = [
     "CheckpointSummary",
     "Chunk",
     "Chunker",
+    "CleanupResult",
     "ContextBudgetExceededError",
     "ConversationBufferMemory",
     "ConversationBufferWindowMemory",
@@ -177,6 +180,7 @@ __all__ = [
     "PydanticParser",
     "RecursiveTextChunker",
     "Relation",
+    "RetentionPolicy",
     "Retrieval",
     "SQLiteCheckpointStore",
     "RetrievedChunk",

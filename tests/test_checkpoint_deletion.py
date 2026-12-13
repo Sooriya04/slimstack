@@ -138,7 +138,8 @@ async def test_cleanup_preserves_active_and_cleans_terminal(store: Any) -> None:
 
     removed = await store.cleanup()
     # 4 AgentStates (done, fail, canc, rej) + 1 HITL (h-done)
-    assert removed == 5
+    assert removed.deleted_count == 5
+    assert removed.protected_retained_count == 4
 
     for rid in ("done", "fail", "canc", "rej"):
         assert await store.load_state(rid) is None

@@ -386,6 +386,136 @@ def _resolve_cleanup_statuses(
     return target
 
 
+class RetentionPolicy(BaseModel):
+    """Opt-in retention policy for explicit checkpoint cleanup."""
+
+    model_config = ConfigDict(frozen=True)
+
+    max_age_days: float | None = Field(default=None, ge=0)
+    max_terminal_checkpoints: int | None = Field(default=None, ge=0)
+    statuses: tuple[CheckpointStatus, ...] = (
+        "completed",
+        "rejected",
+        "cancelled",
+        "failed",
+    )
+
+    @field_validator("max_age_days", "max_terminal_checkpoints", mode="before")
+    @classmethod
+    def _reject_bool_limits(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("Retention limit must be numeric, not bool.")
+        return value
+
+    @field_validator("statuses")
+    @classmethod
+    def _reject_protected_statuses(
+        cls, value: tuple[CheckpointStatus, ...]
+    ) -> tuple[CheckpointStatus, ...]:
+        protected = sorted(set(value) & PROTECTED_CHECKPOINT_STATUSES)
+        if protected:
+            raise ValueError(
+                f"RetentionPolicy cannot include protected statuses {protected}."
+            )
+        return value
+
+
+class CleanupResult(BaseModel):
+    """Summary returned by store.cleanup() reporting deleted and retained counts."""
+
+    model_config = ConfigDict(frozen=True)
+
+    deleted_count: int = Field(ge=0)
+    retained_count: int = Field(ge=0)
+    protected_retained_count: int = Field(ge=0)
+    deleted_run_ids: tuple[str, ...] = ()
+
+
+def _resolve_retention_args(
+    *,
+    policy: RetentionPolicy | None,
+    statuses: Collection[CheckpointStatus] | None,
+    max_age_days: float | None,
+    max_terminal_checkpoints: int | None,
+    force: bool,
+) -> tuple[frozenset[CheckpointStatus], float | None, int | None]:
+    if policy is not None:
+        eff_statuses = statuses if statuses is not None else policy.statuses
+        eff_age = max_age_days if max_age_days is not None else policy.max_age_days
+        eff_max = (
+            max_terminal_checkpoints
+            if max_terminal_checkpoints is not None
+            else policy.max_terminal_checkpoints
+        )
+    else:
+        eff_statuses = statuses
+        eff_age = max_age_days
+        eff_max = max_terminal_checkpoints
+
+    if isinstance(eff_age, bool) or (
+        eff_age is not None and (not isinstance(eff_age, (int, float)) or eff_age < 0)
+    ):
+        raise ValueError("max_age_days must be a non-negative number or None.")
+    if isinstance(eff_max, bool) or (
+        eff_max is not None and (not isinstance(eff_max, int) or eff_max < 0)
+    ):
+        raise ValueError("max_terminal_checkpoints must be a non-negative integer or None.")
+
+    target = _resolve_cleanup_statuses(eff_statuses, force=force)
+    return target, float(eff_age) if eff_age is not None else None, eff_max
+
+
+def _parse_iso_utc(raw: str) -> datetime:
+    dt = datetime.fromisoformat(raw)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _select_retention_deletions(
+    entries: Sequence[tuple[str, CheckpointStatus, str]],
+    *,
+    target_statuses: frozenset[CheckpointStatus],
+    max_age_days: float | None,
+    max_terminal_checkpoints: int | None,
+    now: datetime,
+) -> tuple[list[str], int, int]:
+    """Partition (run_id, status, updated_at) into deletions and retained counts."""
+    now_utc = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
+    age_cutoff = timedelta(days=max_age_days) if max_age_days is not None else None
+    delete_all_eligible = age_cutoff is None and max_terminal_checkpoints is None
+
+    to_delete: list[str] = []
+    remaining_eligible: list[tuple[str, str]] = []
+    retained_other = 0
+    protected_retained = 0
+
+    for run_id, status, updated_at in entries:
+        if status not in target_statuses:
+            retained_other += 1
+            if status in PROTECTED_CHECKPOINT_STATUSES:
+                protected_retained += 1
+            continue
+        if delete_all_eligible:
+            to_delete.append(run_id)
+            continue
+        if age_cutoff is not None and (now_utc - _parse_iso_utc(updated_at)) >= age_cutoff:
+            to_delete.append(run_id)
+            continue
+        remaining_eligible.append((run_id, updated_at))
+
+    if max_terminal_checkpoints is not None and len(remaining_eligible) > max_terminal_checkpoints:
+        remaining_eligible.sort(key=lambda item: item[0])
+        remaining_eligible.sort(key=lambda item: item[1], reverse=True)
+        for run_id, _ in remaining_eligible[max_terminal_checkpoints:]:
+            to_delete.append(run_id)
+        kept_eligible = max_terminal_checkpoints
+    else:
+        kept_eligible = len(remaining_eligible)
+
+    return to_delete, retained_other + kept_eligible, protected_retained
+
+
 @runtime_checkable
 class CheckpointStore(Protocol):
     """Persistence protocol for saving, loading, and deleting run checkpoints."""
@@ -593,25 +723,56 @@ class InMemoryCheckpointStore:
         self,
         *,
         statuses: Collection[CheckpointStatus] | None = None,
+        max_age_days: float | None = None,
+        max_terminal_checkpoints: int | None = None,
+        policy: RetentionPolicy | None = None,
+        now: datetime | None = None,
         force: bool = False,
-    ) -> int:
-        """Delete checkpoints matching target statuses (defaults to terminal/error states)."""
-        target = _resolve_cleanup_statuses(statuses, force=force)
-        if not target:
-            return 0
+    ) -> CleanupResult:
+        """Delete checkpoints matching retention criteria, never touching protected states."""
+        target, eff_age, eff_max = _resolve_retention_args(
+            policy=policy,
+            statuses=statuses,
+            max_age_days=max_age_days,
+            max_terminal_checkpoints=max_terminal_checkpoints,
+            force=force,
+        )
+        now_dt = now or datetime.now(timezone.utc)
         async with self._lock:
-            removed = 0
-            for run_id, raw in list(self._states.items()):
-                state = AgentState.model_validate_json(raw)
-                if state.status in target:
-                    del self._states[run_id]
-                    removed += 1
-            for run_id, raw in list(self._data.items()):
-                cp = InterruptedRunState.model_validate_json(raw)
-                if cp.status in target:
-                    del self._data[run_id]
-                    removed += 1
-            return removed
+            state_entries = [
+                (rid, s.status, s.updated_at)
+                for rid, raw in self._states.items()
+                for s in (AgentState.model_validate_json(raw),)
+            ]
+            hitl_entries = [
+                (rid, c.status, c.updated_at)
+                for rid, raw in self._data.items()
+                for c in (InterruptedRunState.model_validate_json(raw),)
+            ]
+            del_states, ret_states, prot_states = _select_retention_deletions(
+                state_entries,
+                target_statuses=target,
+                max_age_days=eff_age,
+                max_terminal_checkpoints=eff_max,
+                now=now_dt,
+            )
+            del_hitl, ret_hitl, prot_hitl = _select_retention_deletions(
+                hitl_entries,
+                target_statuses=target,
+                max_age_days=eff_age,
+                max_terminal_checkpoints=eff_max,
+                now=now_dt,
+            )
+            for rid in del_states:
+                self._states.pop(rid, None)
+            for rid in del_hitl:
+                self._data.pop(rid, None)
+            return CleanupResult(
+                deleted_count=len(del_states) + len(del_hitl),
+                retained_count=ret_states + ret_hitl,
+                protected_retained_count=prot_states + prot_hitl,
+                deleted_run_ids=tuple(dict.fromkeys([*del_states, *del_hitl])),
+            )
 
 
 class JSONLCheckpointStore:
@@ -872,25 +1033,56 @@ class JSONLCheckpointStore:
         self,
         *,
         statuses: Collection[CheckpointStatus] | None = None,
+        max_age_days: float | None = None,
+        max_terminal_checkpoints: int | None = None,
+        policy: RetentionPolicy | None = None,
+        now: datetime | None = None,
         force: bool = False,
-    ) -> int:
-        """Delete checkpoints matching target statuses (defaults to terminal/error states)."""
-        target = _resolve_cleanup_statuses(statuses, force=force)
-        if not target:
-            return 0
+    ) -> CleanupResult:
+        """Delete checkpoints matching retention criteria, never touching protected states."""
+        target, eff_age, eff_max = _resolve_retention_args(
+            policy=policy,
+            statuses=statuses,
+            max_age_days=max_age_days,
+            max_terminal_checkpoints=max_terminal_checkpoints,
+            force=force,
+        )
+        now_dt = now or datetime.now(timezone.utc)
         async with self._lock:
-            removed = 0
-            for run_id, raw in list(self._states.items()):
-                state = AgentState.model_validate_json(raw)
-                if state.status in target:
-                    del self._states[run_id]
-                    removed += 1
-            for run_id, raw in list(self._data.items()):
-                cp = InterruptedRunState.model_validate_json(raw)
-                if cp.status in target:
-                    del self._data[run_id]
-                    removed += 1
-            return removed
+            state_entries = [
+                (rid, s.status, s.updated_at)
+                for rid, raw in self._states.items()
+                for s in (AgentState.model_validate_json(raw),)
+            ]
+            hitl_entries = [
+                (rid, c.status, c.updated_at)
+                for rid, raw in self._data.items()
+                for c in (InterruptedRunState.model_validate_json(raw),)
+            ]
+            del_states, ret_states, prot_states = _select_retention_deletions(
+                state_entries,
+                target_statuses=target,
+                max_age_days=eff_age,
+                max_terminal_checkpoints=eff_max,
+                now=now_dt,
+            )
+            del_hitl, ret_hitl, prot_hitl = _select_retention_deletions(
+                hitl_entries,
+                target_statuses=target,
+                max_age_days=eff_age,
+                max_terminal_checkpoints=eff_max,
+                now=now_dt,
+            )
+            for rid in del_states:
+                self._states.pop(rid, None)
+            for rid in del_hitl:
+                self._data.pop(rid, None)
+            return CleanupResult(
+                deleted_count=len(del_states) + len(del_hitl),
+                retained_count=ret_states + ret_hitl,
+                protected_retained_count=prot_states + prot_hitl,
+                deleted_run_ids=tuple(dict.fromkeys([*del_states, *del_hitl])),
+            )
 
     def _delete_sync(self, run_id: str) -> bool:
         agent_offsets, hitl_offsets = self._ensure_indexes_sync()
@@ -1054,28 +1246,57 @@ class JSONLCheckpointStore:
         hitl_offsets.pop(run_id, None)
         return True
 
-    def _cleanup_sync(self, target: frozenset[CheckpointStatus]) -> int:
+    def _cleanup_sync(
+        self,
+        target: frozenset[CheckpointStatus],
+        *,
+        max_age_days: float | None,
+        max_terminal_checkpoints: int | None,
+        now: datetime,
+    ) -> CleanupResult:
         agent_offsets, hitl_offsets = self._ensure_indexes_sync()
-        removed = 0
-        for run_id, pos in list(agent_offsets.items()):
-            raw = self._read_line_at(self._agent_file, pos)
-            state = AgentState.model_validate_json(raw)
-            if state.status in target:
-                self._append_line(
-                    self._agent_file, json.dumps({"run_id": run_id, "__deleted__": True})
-                )
-                agent_offsets.pop(run_id, None)
-                removed += 1
-        for run_id, pos in list(hitl_offsets.items()):
-            raw = self._read_line_at(self._hitl_file, pos)
-            cp = InterruptedRunState.model_validate_json(raw)
-            if cp.status in target:
-                self._append_line(
-                    self._hitl_file, json.dumps({"run_id": run_id, "__deleted__": True})
-                )
-                hitl_offsets.pop(run_id, None)
-                removed += 1
-        return removed
+        state_entries: list[tuple[str, CheckpointStatus, str]] = []
+        for run_id, pos in agent_offsets.items():
+            s = AgentState.model_validate_json(self._read_line_at(self._agent_file, pos))
+            state_entries.append((run_id, s.status, s.updated_at))
+
+        hitl_entries: list[tuple[str, CheckpointStatus, str]] = []
+        for run_id, pos in hitl_offsets.items():
+            c = InterruptedRunState.model_validate_json(
+                self._read_line_at(self._hitl_file, pos)
+            )
+            hitl_entries.append((run_id, c.status, c.updated_at))
+
+        del_states, ret_states, prot_states = _select_retention_deletions(
+            state_entries,
+            target_statuses=target,
+            max_age_days=max_age_days,
+            max_terminal_checkpoints=max_terminal_checkpoints,
+            now=now,
+        )
+        del_hitl, ret_hitl, prot_hitl = _select_retention_deletions(
+            hitl_entries,
+            target_statuses=target,
+            max_age_days=max_age_days,
+            max_terminal_checkpoints=max_terminal_checkpoints,
+            now=now,
+        )
+        for rid in del_states:
+            self._append_line(
+                self._agent_file, json.dumps({"run_id": rid, "__deleted__": True})
+            )
+            agent_offsets.pop(rid, None)
+        for rid in del_hitl:
+            self._append_line(
+                self._hitl_file, json.dumps({"run_id": rid, "__deleted__": True})
+            )
+            hitl_offsets.pop(rid, None)
+        return CleanupResult(
+            deleted_count=len(del_states) + len(del_hitl),
+            retained_count=ret_states + ret_hitl,
+            protected_retained_count=prot_states + prot_hitl,
+            deleted_run_ids=tuple(dict.fromkeys([*del_states, *del_hitl])),
+        )
 
     async def delete_run(
         self,
@@ -1109,14 +1330,33 @@ class JSONLCheckpointStore:
         self,
         *,
         statuses: Collection[CheckpointStatus] | None = None,
+        max_age_days: float | None = None,
+        max_terminal_checkpoints: int | None = None,
+        policy: RetentionPolicy | None = None,
+        now: datetime | None = None,
         force: bool = False,
-    ) -> int:
-        """Append tombstones for checkpoints matching target statuses."""
-        target = _resolve_cleanup_statuses(statuses, force=force)
-        if not target:
-            return 0
+    ) -> CleanupResult:
+        """Append tombstones for checkpoints matching retention criteria.
+
+        Note: Append-only tombstones grow ``agent_states.jsonl`` / ``hitl_states.jsonl``
+        across repeated cleanups; future compaction can rewrite live records.
+        """
+        target, eff_age, eff_max = _resolve_retention_args(
+            policy=policy,
+            statuses=statuses,
+            max_age_days=max_age_days,
+            max_terminal_checkpoints=max_terminal_checkpoints,
+            force=force,
+        )
+        now_dt = now or datetime.now(timezone.utc)
         async with self._lock:
-            return await asyncio.to_thread(self._cleanup_sync, target)
+            return await asyncio.to_thread(
+                self._cleanup_sync,
+                target,
+                max_age_days=eff_age,
+                max_terminal_checkpoints=eff_max,
+                now=now_dt,
+            )
 
 
 class SQLiteCheckpointStore:
@@ -1465,25 +1705,56 @@ class SQLiteCheckpointStore:
         self,
         *,
         statuses: Collection[CheckpointStatus] | None = None,
+        max_age_days: float | None = None,
+        max_terminal_checkpoints: int | None = None,
+        policy: RetentionPolicy | None = None,
+        now: datetime | None = None,
         force: bool = False,
-    ) -> int:
-        """Delete checkpoints matching target statuses (defaults to terminal/error states)."""
-        target = _resolve_cleanup_statuses(statuses, force=force)
-        if not target:
-            return 0
+    ) -> CleanupResult:
+        """Delete checkpoints matching retention criteria, never touching protected states."""
+        target, eff_age, eff_max = _resolve_retention_args(
+            policy=policy,
+            statuses=statuses,
+            max_age_days=max_age_days,
+            max_terminal_checkpoints=max_terminal_checkpoints,
+            force=force,
+        )
+        now_dt = now or datetime.now(timezone.utc)
         async with self._lock:
-            removed = 0
-            for run_id, raw in list(self._states.items()):
-                state = AgentState.model_validate_json(raw)
-                if state.status in target:
-                    del self._states[run_id]
-                    removed += 1
-            for run_id, raw in list(self._data.items()):
-                cp = InterruptedRunState.model_validate_json(raw)
-                if cp.status in target:
-                    del self._data[run_id]
-                    removed += 1
-            return removed
+            state_entries = [
+                (rid, s.status, s.updated_at)
+                for rid, raw in self._states.items()
+                for s in (AgentState.model_validate_json(raw),)
+            ]
+            hitl_entries = [
+                (rid, c.status, c.updated_at)
+                for rid, raw in self._data.items()
+                for c in (InterruptedRunState.model_validate_json(raw),)
+            ]
+            del_states, ret_states, prot_states = _select_retention_deletions(
+                state_entries,
+                target_statuses=target,
+                max_age_days=eff_age,
+                max_terminal_checkpoints=eff_max,
+                now=now_dt,
+            )
+            del_hitl, ret_hitl, prot_hitl = _select_retention_deletions(
+                hitl_entries,
+                target_statuses=target,
+                max_age_days=eff_age,
+                max_terminal_checkpoints=eff_max,
+                now=now_dt,
+            )
+            for rid in del_states:
+                self._states.pop(rid, None)
+            for rid in del_hitl:
+                self._data.pop(rid, None)
+            return CleanupResult(
+                deleted_count=len(del_states) + len(del_hitl),
+                retained_count=ret_states + ret_hitl,
+                protected_retained_count=prot_states + prot_hitl,
+                deleted_run_ids=tuple(dict.fromkeys([*del_states, *del_hitl])),
+            )
 
     def _delete_sync(self, run_id: str) -> bool:
         with self._db_lock:
@@ -1727,24 +1998,58 @@ class SQLiteCheckpointStore:
                     f"Failed to delete HITL checkpoint for run_id={run_id!r}: {exc}"
                 ) from exc
 
-    def _cleanup_sync(self, target: frozenset[CheckpointStatus]) -> int:
+    def _cleanup_sync(
+        self,
+        target: frozenset[CheckpointStatus],
+        *,
+        max_age_days: float | None,
+        max_terminal_checkpoints: int | None,
+        now: datetime,
+    ) -> CleanupResult:
         with self._db_lock:
             self._ensure_open()
-            placeholders = ", ".join("?" for _ in target)
-            params = tuple(sorted(target))
             cur = self._conn.cursor()
             try:
                 cur.execute("BEGIN IMMEDIATE;")
-                c1 = cur.execute(
-                    f"DELETE FROM agent_state_checkpoints WHERE status IN ({placeholders});",
-                    params,
-                ).rowcount
-                c2 = cur.execute(
-                    f"DELETE FROM hitl_checkpoints WHERE status IN ({placeholders});",
-                    params,
-                ).rowcount
+                state_entries = cur.execute(
+                    "SELECT run_id, status, updated_at FROM agent_state_checkpoints;"
+                ).fetchall()
+                hitl_entries = cur.execute(
+                    "SELECT run_id, status, updated_at FROM hitl_checkpoints;"
+                ).fetchall()
+                del_states, ret_states, prot_states = _select_retention_deletions(
+                    state_entries,
+                    target_statuses=target,
+                    max_age_days=max_age_days,
+                    max_terminal_checkpoints=max_terminal_checkpoints,
+                    now=now,
+                )
+                del_hitl, ret_hitl, prot_hitl = _select_retention_deletions(
+                    hitl_entries,
+                    target_statuses=target,
+                    max_age_days=max_age_days,
+                    max_terminal_checkpoints=max_terminal_checkpoints,
+                    now=now,
+                )
+                if del_states:
+                    placeholders = ", ".join("?" for _ in del_states)
+                    cur.execute(
+                        f"DELETE FROM agent_state_checkpoints WHERE run_id IN ({placeholders});",
+                        tuple(del_states),
+                    )
+                if del_hitl:
+                    placeholders = ", ".join("?" for _ in del_hitl)
+                    cur.execute(
+                        f"DELETE FROM hitl_checkpoints WHERE run_id IN ({placeholders});",
+                        tuple(del_hitl),
+                    )
                 cur.execute("COMMIT;")
-                return c1 + c2
+                return CleanupResult(
+                    deleted_count=len(del_states) + len(del_hitl),
+                    retained_count=ret_states + ret_hitl,
+                    protected_retained_count=prot_states + prot_hitl,
+                    deleted_run_ids=tuple(dict.fromkeys([*del_states, *del_hitl])),
+                )
             except Exception as exc:
                 try:
                     cur.execute("ROLLBACK;")
@@ -1784,14 +2089,29 @@ class SQLiteCheckpointStore:
         self,
         *,
         statuses: Collection[CheckpointStatus] | None = None,
+        max_age_days: float | None = None,
+        max_terminal_checkpoints: int | None = None,
+        policy: RetentionPolicy | None = None,
+        now: datetime | None = None,
         force: bool = False,
-    ) -> int:
-        """Atomically delete checkpoints matching target statuses."""
-        target = _resolve_cleanup_statuses(statuses, force=force)
-        if not target:
-            return 0
+    ) -> CleanupResult:
+        """Atomically delete checkpoints matching retention criteria."""
+        target, eff_age, eff_max = _resolve_retention_args(
+            policy=policy,
+            statuses=statuses,
+            max_age_days=max_age_days,
+            max_terminal_checkpoints=max_terminal_checkpoints,
+            force=force,
+        )
+        now_dt = now or datetime.now(timezone.utc)
         async with self._async_lock:
-            return await asyncio.to_thread(self._cleanup_sync, target)
+            return await asyncio.to_thread(
+                self._cleanup_sync,
+                target,
+                max_age_days=eff_age,
+                max_terminal_checkpoints=eff_max,
+                now=now_dt,
+            )
 
     async def __aenter__(self) -> SQLiteCheckpointStore:
         return self
