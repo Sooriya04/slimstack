@@ -53,7 +53,7 @@ The core autonomous agent coordinator.
 | `system_prompt` | `str \| None` | `None` | Optional system instruction prepended to conversation history. |
 | `max_iterations` | `int` | `10` | Maximum reasoning/tool execution turns allowed. Must be $\ge 1$. |
 | `approval_policy` | `ApprovalPolicy \| None` | `None` | Optional async policy evaluating `ApprovalRequest` batches before tool execution. |
-| `checkpoint_store` | `CheckpointStore \| None` | `None` | Optional durable store for saving and restoring paused `InterruptedRunState` runs. |
+| `checkpoint_store` | `CheckpointStore \| None` | `None` | Optional store for persisting `AgentState` and paused `InterruptedRunState` runs. |
 
 #### Methods
 
@@ -66,7 +66,11 @@ The core autonomous agent coordinator.
 - **`async for chunk in agent.astream_resume(state, decisions, *, callbacks=None) -> AsyncIterator[StreamChunk]`**
   Streaming counterpart to `resume()`.
 - **`await agent.resume_from_checkpoint(run_id, decisions, *, callbacks=None) -> AgentResult`** / **`astream_resume_from_checkpoint(...)`**
-  Loads an `InterruptedRunState` from `checkpoint_store`, verifies registered tools and schema hashes, and resumes execution.
+  Loads an `InterruptedRunState` from `checkpoint_store`, verifies registered tools and schema hashes, and resumes HITL execution.
+- **`await agent.resume_run(run_id, *, callbacks=None, recover_abandoned=False, **kwargs) -> AgentResult`** / **`astream_resume_run(...)`**
+  Resumes an interrupted, failed, or cancelled `AgentState` run from `checkpoint_store` (pass `recover_abandoned=True` only for stale `"resuming"` runs).
+- **`await agent.load_checkpoint(run_id) -> AgentState | None`** / **`inspect_run_recovery(run_id, *, stale_after_seconds=300.0, now=None) -> RunRecoveryInfo | None`**
+  Read-only checkpoint inspection without executing tools. See [Checkpoints & Recovery](checkpoints.md).
 
 ### Human-in-the-Loop (HITL) Syntax
 

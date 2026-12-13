@@ -97,6 +97,10 @@ recent = await win.get()
 
 They can be passed into `Agent` workflows manually by reading `await buf.get_messages()` (or `await win.get()`) as the message history.
 
+## Checkpoints & Recovery
+
+SlimStack supports execution checkpointing, process-restart resume, HITL persistence, and lifecycle management via `InMemoryCheckpointStore`, `JSONLCheckpointStore`, and `SQLiteCheckpointStore`. See [Checkpoints & Recovery](docs/sdk/checkpoints.md) and the [SDK Documentation](docs/sdk/README.md).
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
