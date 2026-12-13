@@ -273,6 +273,80 @@ class InterruptedRunState(BaseModel):
         return self
 
 
+class CheckpointSummary(BaseModel):
+    """Lightweight metadata summary for a stored AgentState or HITL checkpoint."""
+
+    model_config = ConfigDict(frozen=True)
+
+    run_id: str
+    checkpoint_version: int
+    status: CheckpointStatus
+    iteration: int
+    sequence: int = 0
+    tool_executions: int = 0
+    message_count: int = 0
+    pending_tool_count: int = 0
+    pause_id: str | None = None
+    created_at: str
+    updated_at: str
+
+
+def _validate_pagination(limit: int | None, offset: int) -> None:
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise ValueError("offset must be a non-negative integer.")
+    if limit is not None and (
+        isinstance(limit, bool) or not isinstance(limit, int) or limit < 0
+    ):
+        raise ValueError("limit must be a non-negative integer or None.")
+
+
+def _summarize_agent_state(state: AgentState) -> CheckpointSummary:
+    return CheckpointSummary(
+        run_id=state.run_id,
+        checkpoint_version=state.checkpoint_version,
+        status=state.status,
+        iteration=state.iteration,
+        sequence=state.sequence,
+        tool_executions=state.tool_executions,
+        message_count=len(state.messages),
+        pending_tool_count=len(state.pending_tool_calls),
+        pause_id=None,
+        created_at=state.created_at,
+        updated_at=state.updated_at,
+    )
+
+
+def _summarize_hitl(checkpoint: InterruptedRunState) -> CheckpointSummary:
+    return CheckpointSummary(
+        run_id=checkpoint.run_id,
+        checkpoint_version=checkpoint.checkpoint_version,
+        status=checkpoint.status,
+        iteration=checkpoint.iteration,
+        sequence=0,
+        tool_executions=checkpoint.tool_executions,
+        message_count=len(checkpoint.messages),
+        pending_tool_count=len(checkpoint.pending_calls),
+        pause_id=checkpoint.pause_id,
+        created_at=checkpoint.created_at,
+        updated_at=checkpoint.updated_at,
+    )
+
+
+def _sort_and_paginate_summaries(
+    summaries: list[CheckpointSummary],
+    *,
+    limit: int | None,
+    offset: int,
+) -> list[CheckpointSummary]:
+    summaries.sort(key=lambda s: s.run_id)
+    summaries.sort(key=lambda s: s.updated_at, reverse=True)
+    if offset:
+        summaries = summaries[offset:]
+    if limit is not None:
+        summaries = summaries[:limit]
+    return summaries
+
+
 @runtime_checkable
 class CheckpointStore(Protocol):
     """Persistence protocol for saving, loading, and deleting run checkpoints."""
@@ -366,6 +440,56 @@ class InMemoryCheckpointStore:
             raise CheckpointError(
                 f"Failed to deserialize AgentState for run_id={run_id!r}: {exc}"
             ) from exc
+
+    async def list_states(
+        self,
+        *,
+        status: CheckpointStatus | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[CheckpointSummary]:
+        """List lightweight metadata for stored AgentState checkpoints."""
+        _validate_pagination(limit, offset)
+        async with self._lock:
+            raw_items = list(self._states.items())
+        summaries: list[CheckpointSummary] = []
+        for run_id, raw in raw_items:
+            try:
+                state = AgentState.model_validate_json(raw)
+            except CheckpointError:
+                raise
+            except Exception as exc:
+                raise CheckpointError(
+                    f"Failed to deserialize AgentState for run_id={run_id!r}: {exc}"
+                ) from exc
+            if status is None or state.status == status:
+                summaries.append(_summarize_agent_state(state))
+        return _sort_and_paginate_summaries(summaries, limit=limit, offset=offset)
+
+    async def list_checkpoints(
+        self,
+        *,
+        status: CheckpointStatus | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[CheckpointSummary]:
+        """List lightweight metadata for stored HITL InterruptedRunState checkpoints."""
+        _validate_pagination(limit, offset)
+        async with self._lock:
+            raw_items = list(self._data.items())
+        summaries: list[CheckpointSummary] = []
+        for run_id, raw in raw_items:
+            try:
+                cp = InterruptedRunState.model_validate_json(raw)
+            except CheckpointError:
+                raise
+            except Exception as exc:
+                raise CheckpointError(
+                    f"Failed to deserialize checkpoint for run_id={run_id!r}: {exc}"
+                ) from exc
+            if status is None or cp.status == status:
+                summaries.append(_summarize_hitl(cp))
+        return _sort_and_paginate_summaries(summaries, limit=limit, offset=offset)
 
 
 class JSONLCheckpointStore:
@@ -513,6 +637,56 @@ class JSONLCheckpointStore:
                 f"Failed to deserialize AgentState for run_id={run_id!r}: {exc}"
             ) from exc
 
+    async def list_states(
+        self,
+        *,
+        status: CheckpointStatus | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[CheckpointSummary]:
+        """List lightweight metadata for stored AgentState checkpoints."""
+        _validate_pagination(limit, offset)
+        async with self._lock:
+            raw_items = list(self._states.items())
+        summaries: list[CheckpointSummary] = []
+        for run_id, raw in raw_items:
+            try:
+                state = AgentState.model_validate_json(raw)
+            except CheckpointError:
+                raise
+            except Exception as exc:
+                raise CheckpointError(
+                    f"Failed to deserialize AgentState for run_id={run_id!r}: {exc}"
+                ) from exc
+            if status is None or state.status == status:
+                summaries.append(_summarize_agent_state(state))
+        return _sort_and_paginate_summaries(summaries, limit=limit, offset=offset)
+
+    async def list_checkpoints(
+        self,
+        *,
+        status: CheckpointStatus | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[CheckpointSummary]:
+        """List lightweight metadata for stored HITL InterruptedRunState checkpoints."""
+        _validate_pagination(limit, offset)
+        async with self._lock:
+            raw_items = list(self._data.items())
+        summaries: list[CheckpointSummary] = []
+        for run_id, raw in raw_items:
+            try:
+                cp = InterruptedRunState.model_validate_json(raw)
+            except CheckpointError:
+                raise
+            except Exception as exc:
+                raise CheckpointError(
+                    f"Failed to deserialize checkpoint for run_id={run_id!r}: {exc}"
+                ) from exc
+            if status is None or cp.status == status:
+                summaries.append(_summarize_hitl(cp))
+        return _sort_and_paginate_summaries(summaries, limit=limit, offset=offset)
+
     def _delete_sync(self, run_id: str) -> bool:
         agent_offsets, hitl_offsets = self._ensure_indexes_sync()
         removed = False
@@ -546,6 +720,68 @@ class JSONLCheckpointStore:
     async def delete(self, run_id: str) -> bool:
         async with self._lock:
             return await asyncio.to_thread(self._delete_sync, run_id)
+
+    def _list_states_sync(self, status: CheckpointStatus | None) -> list[CheckpointSummary]:
+        agent_offsets, _ = self._ensure_indexes_sync()
+        summaries: list[CheckpointSummary] = []
+        for run_id, pos in agent_offsets.items():
+            raw = self._read_line_at(self._agent_file, pos)
+            try:
+                state = AgentState.model_validate_json(raw)
+            except CheckpointError:
+                raise
+            except Exception as exc:
+                raise CheckpointError(
+                    f"Failed to deserialize AgentState for run_id={run_id!r}: {exc}"
+                ) from exc
+            if status is None or state.status == status:
+                summaries.append(_summarize_agent_state(state))
+        return summaries
+
+    def _list_checkpoints_sync(
+        self, status: CheckpointStatus | None
+    ) -> list[CheckpointSummary]:
+        _, hitl_offsets = self._ensure_indexes_sync()
+        summaries: list[CheckpointSummary] = []
+        for run_id, pos in hitl_offsets.items():
+            raw = self._read_line_at(self._hitl_file, pos)
+            try:
+                cp = InterruptedRunState.model_validate_json(raw)
+            except CheckpointError:
+                raise
+            except Exception as exc:
+                raise CheckpointError(
+                    f"Failed to deserialize checkpoint for run_id={run_id!r}: {exc}"
+                ) from exc
+            if status is None or cp.status == status:
+                summaries.append(_summarize_hitl(cp))
+        return summaries
+
+    async def list_states(
+        self,
+        *,
+        status: CheckpointStatus | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[CheckpointSummary]:
+        """List lightweight metadata for stored AgentState checkpoints."""
+        _validate_pagination(limit, offset)
+        async with self._lock:
+            summaries = await asyncio.to_thread(self._list_states_sync, status)
+        return _sort_and_paginate_summaries(summaries, limit=limit, offset=offset)
+
+    async def list_checkpoints(
+        self,
+        *,
+        status: CheckpointStatus | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[CheckpointSummary]:
+        """List lightweight metadata for stored HITL InterruptedRunState checkpoints."""
+        _validate_pagination(limit, offset)
+        async with self._lock:
+            summaries = await asyncio.to_thread(self._list_checkpoints_sync, status)
+        return _sort_and_paginate_summaries(summaries, limit=limit, offset=offset)
 
 
 class SQLiteCheckpointStore:
@@ -781,6 +1017,56 @@ class SQLiteCheckpointStore:
                 f"Failed to deserialize AgentState for run_id={run_id!r}: {exc}"
             ) from exc
 
+    async def list_states(
+        self,
+        *,
+        status: CheckpointStatus | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[CheckpointSummary]:
+        """List lightweight metadata for stored AgentState checkpoints."""
+        _validate_pagination(limit, offset)
+        async with self._lock:
+            raw_items = list(self._states.items())
+        summaries: list[CheckpointSummary] = []
+        for run_id, raw in raw_items:
+            try:
+                state = AgentState.model_validate_json(raw)
+            except CheckpointError:
+                raise
+            except Exception as exc:
+                raise CheckpointError(
+                    f"Failed to deserialize AgentState for run_id={run_id!r}: {exc}"
+                ) from exc
+            if status is None or state.status == status:
+                summaries.append(_summarize_agent_state(state))
+        return _sort_and_paginate_summaries(summaries, limit=limit, offset=offset)
+
+    async def list_checkpoints(
+        self,
+        *,
+        status: CheckpointStatus | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[CheckpointSummary]:
+        """List lightweight metadata for stored HITL InterruptedRunState checkpoints."""
+        _validate_pagination(limit, offset)
+        async with self._lock:
+            raw_items = list(self._data.items())
+        summaries: list[CheckpointSummary] = []
+        for run_id, raw in raw_items:
+            try:
+                cp = InterruptedRunState.model_validate_json(raw)
+            except CheckpointError:
+                raise
+            except Exception as exc:
+                raise CheckpointError(
+                    f"Failed to deserialize checkpoint for run_id={run_id!r}: {exc}"
+                ) from exc
+            if status is None or cp.status == status:
+                summaries.append(_summarize_hitl(cp))
+        return _sort_and_paginate_summaries(summaries, limit=limit, offset=offset)
+
     def _delete_sync(self, run_id: str) -> bool:
         with self._db_lock:
             self._ensure_open()
@@ -831,6 +1117,97 @@ class SQLiteCheckpointStore:
     async def delete(self, run_id: str) -> bool:
         async with self._async_lock:
             return await asyncio.to_thread(self._delete_sync, run_id)
+
+    def _list_rows_sync(
+        self,
+        table: str,
+        *,
+        status: CheckpointStatus | None,
+        limit: int | None,
+        offset: int,
+    ) -> list[tuple[str, str]]:
+        with self._db_lock:
+            self._ensure_open()
+            clauses: list[str] = []
+            params: list[Any] = []
+            if status is not None:
+                clauses.append("status = ?")
+                params.append(status)
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            sql = (
+                f"SELECT run_id, payload_json FROM {table} {where} "
+                "ORDER BY updated_at DESC, run_id ASC"
+            )
+            if limit is not None:
+                sql += " LIMIT ? OFFSET ?"
+                params.extend([limit, offset])
+            elif offset > 0:
+                sql += " LIMIT -1 OFFSET ?"
+                params.append(offset)
+            try:
+                return self._conn.execute(sql, params).fetchall()
+            except sqlite3.Error as exc:
+                raise CheckpointError(f"Failed to list rows from {table}: {exc}") from exc
+
+    async def list_states(
+        self,
+        *,
+        status: CheckpointStatus | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[CheckpointSummary]:
+        """List lightweight metadata for stored AgentState checkpoints."""
+        _validate_pagination(limit, offset)
+        async with self._async_lock:
+            rows = await asyncio.to_thread(
+                self._list_rows_sync,
+                "agent_state_checkpoints",
+                status=status,
+                limit=limit,
+                offset=offset,
+            )
+        summaries: list[CheckpointSummary] = []
+        for run_id, raw in rows:
+            try:
+                state = AgentState.model_validate_json(raw)
+            except CheckpointError:
+                raise
+            except Exception as exc:
+                raise CheckpointError(
+                    f"Failed to deserialize AgentState for run_id={run_id!r}: {exc}"
+                ) from exc
+            summaries.append(_summarize_agent_state(state))
+        return summaries
+
+    async def list_checkpoints(
+        self,
+        *,
+        status: CheckpointStatus | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[CheckpointSummary]:
+        """List lightweight metadata for stored HITL InterruptedRunState checkpoints."""
+        _validate_pagination(limit, offset)
+        async with self._async_lock:
+            rows = await asyncio.to_thread(
+                self._list_rows_sync,
+                "hitl_checkpoints",
+                status=status,
+                limit=limit,
+                offset=offset,
+            )
+        summaries: list[CheckpointSummary] = []
+        for run_id, raw in rows:
+            try:
+                cp = InterruptedRunState.model_validate_json(raw)
+            except CheckpointError:
+                raise
+            except Exception as exc:
+                raise CheckpointError(
+                    f"Failed to deserialize checkpoint for run_id={run_id!r}: {exc}"
+                ) from exc
+            summaries.append(_summarize_hitl(cp))
+        return summaries
 
     async def close(self) -> None:
         """Close the underlying SQLite connection (idempotent)."""
