@@ -1,20 +1,22 @@
-# slimstack
+# SlimStack
 
-**The unbloated AI stack.** Minimal, zero-bloat inference and agent orchestration primitives for Python.
+**The unbloated AI stack.** A minimal, strictly typed, async-first Python library for LLM inference, autonomous agents, structured outputs, RAG, and durable execution.
 
-> **Status:** `0.0.1` — Initial package reservation. Core orchestration primitives are under active development.
+---
 
-## Why slimstack?
+## Why SlimStack?
 
-Most LLM frameworks bury simple composition under deep class hierarchies, heavy transitive dependencies, and opaque abstractions. `slimstack` is designed to give you the useful primitives—composable runnables, prompts, OpenAI-compatible model clients, structured parsers, schema-typed tools, and local trace hooks—in a few hundred lines of readable, strictly typed Python.
+Most LLM frameworks bury simple workflows under deep class hierarchies, heavy transitive dependencies, and opaque abstractions. SlimStack gives you clean, composable primitives in readable Python with only `httpx`, `pydantic`, and `uuid6` in core—no `langchain*` packages, no vendor SDK lock-in, and no mandatory telemetry servers.
 
-## Planned Design
+## Core Features
 
-- **Minimal footprint:** Only `httpx`, `pydantic`, and `uuid6` in core (with `pypdf`, `chromadb`, `faiss-cpu`, and `qdrant-client` as optional extras — no `langchain*` packages, no vendor SDK bloat, no mandatory telemetry servers).
-- **Flat public API:** Everything imported straight from `slimstack` (`Agent`, `Model`, `Tool`, `tool`, `TextLoader`, `MarkdownLoader`, `PDFLoader`, etc.).
-- **Sync, async, and streaming:** First-class async model inference, streaming deltas, and autonomous multi-turn tool loops.
-- **OpenAI-compatible by default:** Works out of the box with local servers (Ollama, `llama.cpp`, vLLM) and hosted OpenAI-compatible endpoints.
-- **Document Loaders:** Built-in zero-bloat loaders (`TextLoader`, `MarkdownLoader`, `PDFLoader`) supporting lazy generators and file safety limits.
+- **OpenAI-Compatible Models & Streaming:** Sync, async, and SSE streaming (`Model`) with configurable `RetryPolicy` (exponential backoff, jitter, `Retry-After`) and timeouts.
+- **Autonomous Agents & Parallel Tools:** Async-first `Agent` loop with `@tool` schema reflection, bounded concurrent tool execution, worker-thread offloading for sync tools, and iteration/execution budgets.
+- **Structured Output & Recovery:** `OutputConfig` and built-in parsers (`PydanticParser`, `JsonParser`, `MarkdownParser`, `XmlParser`, `CsvParser`, `ListParser`, primitives) with bounded output correction.
+- **Human-in-the-Loop (HITL):** Policy-driven tool approval (`ApprovalPolicy`), execution pausing, and resumption with `approve`, `reject`, `edit`, or `cancel` decisions.
+- **Checkpointing & Process-Restart Resume:** Versioned `AgentState` and HITL `InterruptedRunState` persistence across `InMemoryCheckpointStore`, `JSONLCheckpointStore`, and `SQLiteCheckpointStore`, with `resume_run()`, `astream_resume_run()`, retention policies, and abandoned-run inspection.
+- **Memory & RAG Primitives:** Buffer, window, summary, token-buffer, entity, knowledge-graph, and long-term memory alongside document loaders (`TextLoader`, `MarkdownLoader`, `PDFLoader`), chunkers, embeddings, and vector stores.
+- **Observability:** Typed lifecycle events (`AgentStartEvent`, `ModelEndEvent`, `ToolStartEvent`, etc.) via `CallbackHandler` and `contextvars` with zero network I/O in core.
 
 ## Installation
 
@@ -22,84 +24,41 @@ Most LLM frameworks bury simple composition under deep class hierarchies, heavy 
 pip install slimstack
 ```
 
-## Quick Example: Document Loaders
+Requires Python `>=3.10`.
+
+## Quick Start
 
 ```python
-from slimstack import MarkdownLoader, PDFLoader, TextLoader
+import asyncio
+from slimstack import Agent, Model, SQLiteCheckpointStore, tool
 
-# Verbatim text & markdown loading
-docs = TextLoader().load("notes.txt")
-md_docs = MarkdownLoader().load("README.md")
+@tool
+def get_weather(city: str) -> str:
+    return f"24°C and clear in {city}"
 
-# Page-by-page streaming PDF loading
-pdf_loader = PDFLoader()
-for page_doc in pdf_loader.lazy_load("report.pdf"):
-    print(f"Page {page_doc.metadata['page_number']}: {len(page_doc.content)} chars")
+async def main() -> None:
+    model = Model(model_name="gpt-4o-mini", api_key="...")
+    async with SQLiteCheckpointStore("./checkpoints.db") as store:
+        agent = Agent(
+            model=model,
+            tools=[get_weather],
+            checkpoint_store=store,
+        )
+        result = await agent.run("What is the weather in Tokyo?")
+        print(result.response.message.content)
+
+asyncio.run(main())
 ```
 
-## Embeddings
+## Documentation
 
-SlimStack provides a provider-independent async embedding interface (`Embedder` Protocol) with no coupling to loaders, chunkers, or vector stores:
-
-- **Contracts:** `Embedder` (`@runtime_checkable` `Protocol` with dynamic `dimensions` discovery, `embed_query`, and `embed_documents`) and `EmbeddingError`.
-- **Backend:** `OpenAIEmbeddings` — async OpenAI-compatible `/v1/embeddings` client built on `httpx.AsyncClient` with batching and secret redaction.
-
-## Vector Stores
-
-SlimStack provides a minimal, async-first vector storage and similarity search interface (`VectorStore` Protocol) decoupled from embedding generation, document loaders, and chunkers:
-
-- **Contracts:** `VectorRecord` (frozen Pydantic v2 model with `id`, `vector`, optional `text`, and `metadata`; defaults `id` to an RFC 9562 UUIDv7 string via `uuid6`) and `SearchResult` (`record`, finite `score`).
-- **Backend:** `InMemoryVectorStore(dimensions=None, metric="cosine")` — pure-Python reference store supporting `"cosine"` (default), `"dot"`, and `"euclidean"` (negative distance, higher is more similar).
-- **Validation & Filtering:** Enforces non-empty finite float vectors, locks `dimensions` on first insert if unset (rejecting mismatches atomically), and supports exact-match `metadata` filtering on `search(..., k=5, filter=...)`.
-- **Limitations:** `InMemoryVectorStore` performs $O(N \cdot D)$ linear scans with exact-match metadata filtering only; external vector database adapters are not included.
-
-## Retrieval
-
-SlimStack provides a minimal async `Retrieval` class composing `Embedder` and `VectorStore` without coupling to loaders, chunkers, or provider SDKs:
-
-- **Ingestion (`await retrieval.ingest(items)`):** Accepts `Document` and/or `Chunk` sequences, reuses precomputed `Chunk.embedding` values, batch-embeds remaining items in a single `embed_documents` call, and stores `VectorRecord`s via `VectorStore.add`.
-- **Search (`await retrieval.search(query, *, k=5, filter=None, score_threshold=None)`):** Embeds `query` via `embed_query`, queries `VectorStore.search`, optionally filters by `score >= score_threshold`, and returns frozen `RetrievedChunk` (`id`, `content`, `score`, `metadata`) objects.
-
-```python
-from slimstack import Document, InMemoryVectorStore, OpenAIEmbeddings, Retrieval
-
-embedder = OpenAIEmbeddings(api_key="...", model="text-embedding-3-small")
-store = InMemoryVectorStore(metric="cosine")
-retrieval = Retrieval(embedder, store)
-
-await retrieval.ingest([Document(content="SlimStack is minimal.", metadata={"topic": "intro"})])
-hits = await retrieval.search("minimal", k=3, filter={"topic": "intro"}, score_threshold=0.5)
-```
-
-## Conversation Memory
-
-SlimStack provides five minimal, async-first in-memory conversation components using `Message`:
-
-- **`ConversationBufferMemory`**: Retains the complete conversation history in insertion order (`add(message)`, `get_messages()`, `clear()`).
-- **`ConversationBufferWindowMemory(k)`**: Retains only the most recent `k` messages, automatically evicting the oldest (`add(message)`, `get()`, `clear()`).
-- **`ConversationSummaryMemory(model, *, summary="")`**: Uses a `Model` via `agenerate()` to maintain a progressively updated conversation summary (`add(message)`, `get_summary()`, `clear()`).
-- **`ConversationSummaryBufferMemory(model, max_token_limit=2000, *, summary="")`**: Keeps recent messages within `max_token_limit` and summarizes older evicted messages (`add(message)`, `get_messages()`, `get_summary()`, `clear()`).
-- **`ConversationTokenBufferMemory(max_token_limit=2000, *, token_counter=None)`**: Retains recent messages within `max_token_limit` without summarization (`add(message)`, `get()`, `clear()`).
-
-Both return shallow copies so caller mutations cannot alter internal state.
-
-```python
-from slimstack import ConversationBufferMemory, ConversationBufferWindowMemory, Message
-
-buf = ConversationBufferMemory()
-await buf.add(Message(role="user", content="Hello"))
-history = await buf.get_messages()
-
-win = ConversationBufferWindowMemory(k=10)
-await win.add(Message(role="user", content="Latest turn"))
-recent = await win.get()
-```
-
-They can be passed into `Agent` workflows manually by reading `await buf.get_messages()` (or `await win.get()`) as the message history.
-
-## Checkpoints & Recovery
-
-SlimStack supports execution checkpointing, process-restart resume, HITL persistence, and lifecycle management via `InMemoryCheckpointStore`, `JSONLCheckpointStore`, and `SQLiteCheckpointStore`. See [Checkpoints & Recovery](docs/sdk/checkpoints.md) and the [SDK Documentation](docs/sdk/README.md).
+- [SDK Overview](docs/sdk/README.md)
+- [Agents & HITL](docs/sdk/agents.md)
+- [Checkpoints & Recovery](docs/sdk/checkpoints.md)
+- [Models & Retries](docs/sdk/models.md)
+- [Tools](docs/sdk/tools.md)
+- [Messages & Engine Contracts](docs/sdk/messages.md)
+- [Loaders & Chunkers](docs/sdk/loaders.md)
 
 ## License
 
