@@ -40,7 +40,9 @@ from slimstack.checkpoints import (
     InterruptedRunState,
     JSONLCheckpointStore,
     RetentionPolicy,
+    RunRecoveryInfo,
     SQLiteCheckpointStore,
+    assess_run_recovery,
 )
 from slimstack.chunkers import Chunker, MarkdownChunker, RecursiveTextChunker
 from slimstack.context import reduce_context
@@ -182,6 +184,7 @@ __all__ = [
     "Relation",
     "RetentionPolicy",
     "Retrieval",
+    "RunRecoveryInfo",
     "SQLiteCheckpointStore",
     "RetrievedChunk",
     "RetryPolicy",
@@ -197,6 +200,7 @@ __all__ = [
     "ToolRegistry",
     "ToolResult",
     "ToolStartEvent",
+    "assess_run_recovery",
     "VectorRecord",
     "VectorStore",
     "VectorStoreError",

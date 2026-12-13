@@ -516,6 +516,158 @@ def _select_retention_deletions(
     return to_delete, retained_other + kept_eligible, protected_retained
 
 
+class RunRecoveryInfo(BaseModel):
+    """Explicit recovery eligibility and abandonment inspection for an AgentState."""
+
+    model_config = ConfigDict(frozen=True)
+
+    run_id: str
+    status: CheckpointStatus
+    sequence: int
+    iteration: int
+    updated_at: str
+    inactive_seconds: float = Field(ge=0.0)
+    is_abandoned: bool
+    resumable: bool
+    requires_recover_abandoned: bool
+    requires_hitl_approval: bool
+    reason: str
+
+
+def _validate_stale_after(stale_after_seconds: float) -> float:
+    if (
+        isinstance(stale_after_seconds, bool)
+        or not isinstance(stale_after_seconds, (int, float))
+        or stale_after_seconds <= 0
+    ):
+        raise ValueError("stale_after_seconds must be a positive number.")
+    return float(stale_after_seconds)
+
+
+def assess_run_recovery(
+    state: AgentState,
+    *,
+    stale_after_seconds: float = 300.0,
+    now: datetime | None = None,
+) -> RunRecoveryInfo:
+    """Inspect an AgentState for potential abandonment and explicit recovery eligibility."""
+    threshold = _validate_stale_after(stale_after_seconds)
+    now_dt = now or datetime.now(timezone.utc)
+    now_utc = (
+        now_dt.replace(tzinfo=timezone.utc)
+        if now_dt.tzinfo is None
+        else now_dt.astimezone(timezone.utc)
+    )
+    inactive = max(0.0, (now_utc - _parse_iso_utc(state.updated_at)).total_seconds())
+
+    if state.status == "awaiting_approval":
+        return RunRecoveryInfo(
+            run_id=state.run_id,
+            status=state.status,
+            sequence=state.sequence,
+            iteration=state.iteration,
+            updated_at=state.updated_at,
+            inactive_seconds=inactive,
+            is_abandoned=False,
+            resumable=False,
+            requires_recover_abandoned=False,
+            requires_hitl_approval=True,
+            reason="Awaiting HITL approval; use resume_from_checkpoint().",
+        )
+    if state.status in ("completed", "rejected"):
+        return RunRecoveryInfo(
+            run_id=state.run_id,
+            status=state.status,
+            sequence=state.sequence,
+            iteration=state.iteration,
+            updated_at=state.updated_at,
+            inactive_seconds=inactive,
+            is_abandoned=False,
+            resumable=False,
+            requires_recover_abandoned=False,
+            requires_hitl_approval=False,
+            reason=f"Terminal status {state.status!r}; not resumable.",
+        )
+    if state.status in ("failed", "cancelled"):
+        return RunRecoveryInfo(
+            run_id=state.run_id,
+            status=state.status,
+            sequence=state.sequence,
+            iteration=state.iteration,
+            updated_at=state.updated_at,
+            inactive_seconds=inactive,
+            is_abandoned=False,
+            resumable=True,
+            requires_recover_abandoned=False,
+            requires_hitl_approval=False,
+            reason=f"Interrupted ({state.status}); resumable via resume_run().",
+        )
+    if state.status == "resuming":
+        abandoned = inactive >= threshold
+        return RunRecoveryInfo(
+            run_id=state.run_id,
+            status=state.status,
+            sequence=state.sequence,
+            iteration=state.iteration,
+            updated_at=state.updated_at,
+            inactive_seconds=inactive,
+            is_abandoned=abandoned,
+            resumable=abandoned,
+            requires_recover_abandoned=True,
+            requires_hitl_approval=False,
+            reason=(
+                f"Potentially abandoned 'resuming' run (inactive {inactive:.1f}s >= "
+                f"{threshold:.1f}s); pass recover_abandoned=True to resume_run()."
+                if abandoned
+                else f"Active 'resuming' run (inactive {inactive:.1f}s < {threshold:.1f}s)."
+            ),
+        )
+    # status == "running"
+    abandoned = inactive >= threshold
+    return RunRecoveryInfo(
+        run_id=state.run_id,
+        status=state.status,
+        sequence=state.sequence,
+        iteration=state.iteration,
+        updated_at=state.updated_at,
+        inactive_seconds=inactive,
+        is_abandoned=abandoned,
+        resumable=True,
+        requires_recover_abandoned=False,
+        requires_hitl_approval=False,
+        reason=(
+            f"Potentially abandoned 'running' run (inactive {inactive:.1f}s >= "
+            f"{threshold:.1f}s); resumable via resume_run()."
+            if abandoned
+            else f"Active 'running' run (inactive {inactive:.1f}s < {threshold:.1f}s)."
+        ),
+    )
+
+
+def _filter_and_paginate_abandoned(
+    states: Sequence[AgentState],
+    *,
+    stale_after_seconds: float,
+    now: datetime | None,
+    limit: int | None,
+    offset: int,
+) -> list[RunRecoveryInfo]:
+    abandoned: list[RunRecoveryInfo] = []
+    for state in states:
+        info = assess_run_recovery(
+            state, stale_after_seconds=stale_after_seconds, now=now
+        )
+        if info.is_abandoned:
+            abandoned.append(info)
+    abandoned.sort(key=lambda r: r.run_id)
+    abandoned.sort(key=lambda r: r.updated_at, reverse=True)
+    if offset:
+        abandoned = abandoned[offset:]
+    if limit is not None:
+        abandoned = abandoned[:limit]
+    return abandoned
+
+
 @runtime_checkable
 class CheckpointStore(Protocol):
     """Persistence protocol for saving, loading, and deleting run checkpoints."""
@@ -773,6 +925,29 @@ class InMemoryCheckpointStore:
                 protected_retained_count=prot_states + prot_hitl,
                 deleted_run_ids=tuple(dict.fromkeys([*del_states, *del_hitl])),
             )
+
+    async def list_abandoned_runs(
+        self,
+        *,
+        stale_after_seconds: float = 300.0,
+        now: datetime | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[RunRecoveryInfo]:
+        """Inspect potentially abandoned 'running' or 'resuming' AgentState runs."""
+        _validate_stale_after(stale_after_seconds)
+        _validate_pagination(limit, offset)
+        async with self._lock:
+            states = [
+                AgentState.model_validate_json(raw) for raw in self._states.values()
+            ]
+        return _filter_and_paginate_abandoned(
+            states,
+            stale_after_seconds=stale_after_seconds,
+            now=now,
+            limit=limit,
+            offset=offset,
+        )
 
 
 class JSONLCheckpointStore:
@@ -1084,6 +1259,29 @@ class JSONLCheckpointStore:
                 deleted_run_ids=tuple(dict.fromkeys([*del_states, *del_hitl])),
             )
 
+    async def list_abandoned_runs(
+        self,
+        *,
+        stale_after_seconds: float = 300.0,
+        now: datetime | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[RunRecoveryInfo]:
+        """Inspect potentially abandoned 'running' or 'resuming' AgentState runs."""
+        _validate_stale_after(stale_after_seconds)
+        _validate_pagination(limit, offset)
+        async with self._lock:
+            states = [
+                AgentState.model_validate_json(raw) for raw in self._states.values()
+            ]
+        return _filter_and_paginate_abandoned(
+            states,
+            stale_after_seconds=stale_after_seconds,
+            now=now,
+            limit=limit,
+            offset=offset,
+        )
+
     def _delete_sync(self, run_id: str) -> bool:
         agent_offsets, hitl_offsets = self._ensure_indexes_sync()
         removed = False
@@ -1357,6 +1555,37 @@ class JSONLCheckpointStore:
                 max_terminal_checkpoints=eff_max,
                 now=now_dt,
             )
+
+    def _list_abandoned_sync(self) -> list[AgentState]:
+        agent_offsets, _ = self._ensure_indexes_sync()
+        states: list[AgentState] = []
+        for run_id, pos in agent_offsets.items():
+            raw = self._read_line_at(self._agent_file, pos)
+            state = AgentState.model_validate_json(raw)
+            if state.status in ("running", "resuming"):
+                states.append(state)
+        return states
+
+    async def list_abandoned_runs(
+        self,
+        *,
+        stale_after_seconds: float = 300.0,
+        now: datetime | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[RunRecoveryInfo]:
+        """Inspect potentially abandoned 'running' or 'resuming' AgentState runs."""
+        _validate_stale_after(stale_after_seconds)
+        _validate_pagination(limit, offset)
+        async with self._lock:
+            states = await asyncio.to_thread(self._list_abandoned_sync)
+        return _filter_and_paginate_abandoned(
+            states,
+            stale_after_seconds=stale_after_seconds,
+            now=now,
+            limit=limit,
+            offset=offset,
+        )
 
 
 class SQLiteCheckpointStore:
@@ -1756,6 +1985,29 @@ class SQLiteCheckpointStore:
                 deleted_run_ids=tuple(dict.fromkeys([*del_states, *del_hitl])),
             )
 
+    async def list_abandoned_runs(
+        self,
+        *,
+        stale_after_seconds: float = 300.0,
+        now: datetime | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[RunRecoveryInfo]:
+        """Inspect potentially abandoned 'running' or 'resuming' AgentState runs."""
+        _validate_stale_after(stale_after_seconds)
+        _validate_pagination(limit, offset)
+        async with self._lock:
+            states = [
+                AgentState.model_validate_json(raw) for raw in self._states.values()
+            ]
+        return _filter_and_paginate_abandoned(
+            states,
+            stale_after_seconds=stale_after_seconds,
+            now=now,
+            limit=limit,
+            offset=offset,
+        )
+
     def _delete_sync(self, run_id: str) -> bool:
         with self._db_lock:
             self._ensure_open()
@@ -1897,6 +2149,37 @@ class SQLiteCheckpointStore:
                 ) from exc
             summaries.append(_summarize_hitl(cp))
         return summaries
+
+    async def list_abandoned_runs(
+        self,
+        *,
+        stale_after_seconds: float = 300.0,
+        now: datetime | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[RunRecoveryInfo]:
+        """Inspect potentially abandoned 'running' or 'resuming' AgentState runs."""
+        _validate_stale_after(stale_after_seconds)
+        _validate_pagination(limit, offset)
+        async with self._async_lock:
+            rows = await asyncio.to_thread(
+                self._list_rows_sync,
+                "agent_state_checkpoints",
+                status=None,
+                limit=None,
+                offset=0,
+            )
+        states = [
+            AgentState.model_validate_json(raw)
+            for _, raw in rows
+        ]
+        return _filter_and_paginate_abandoned(
+            states,
+            stale_after_seconds=stale_after_seconds,
+            now=now,
+            limit=limit,
+            offset=offset,
+        )
 
     async def close(self) -> None:
         """Close the underlying SQLite connection (idempotent)."""
@@ -2112,6 +2395,37 @@ class SQLiteCheckpointStore:
                 max_terminal_checkpoints=eff_max,
                 now=now_dt,
             )
+
+    async def list_abandoned_runs(
+        self,
+        *,
+        stale_after_seconds: float = 300.0,
+        now: datetime | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[RunRecoveryInfo]:
+        """Inspect potentially abandoned 'running' or 'resuming' AgentState runs."""
+        _validate_stale_after(stale_after_seconds)
+        _validate_pagination(limit, offset)
+        async with self._async_lock:
+            rows = await asyncio.to_thread(
+                self._list_rows_sync,
+                "agent_state_checkpoints",
+                status=None,
+                limit=None,
+                offset=0,
+            )
+        states = [
+            AgentState.model_validate_json(raw)
+            for _, raw in rows
+        ]
+        return _filter_and_paginate_abandoned(
+            states,
+            stale_after_seconds=stale_after_seconds,
+            now=now,
+            limit=limit,
+            offset=offset,
+        )
 
     async def __aenter__(self) -> SQLiteCheckpointStore:
         return self

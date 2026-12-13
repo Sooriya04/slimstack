@@ -23,7 +23,9 @@ from slimstack.checkpoints import (
     CheckpointStatus,
     CheckpointStore,
     InterruptedRunState,
+    RunRecoveryInfo,
     _utc_now_iso,
+    assess_run_recovery,
     build_tool_schema_hashes,
     validate_checkpoint_transition,
     verify_checkpoint_tools,
@@ -1150,6 +1152,21 @@ class Agent:
         if not callable(load_state):
             return None
         return await load_state(run_id)
+
+    async def inspect_run_recovery(
+        self,
+        run_id: str,
+        *,
+        stale_after_seconds: float = 300.0,
+        now: Any = None,
+    ) -> RunRecoveryInfo | None:
+        """Inspect a saved AgentState checkpoint for abandonment and recovery eligibility."""
+        state = await self.load_checkpoint(run_id)
+        if state is None:
+            return None
+        return assess_run_recovery(
+            state, stale_after_seconds=stale_after_seconds, now=now
+        )
 
     async def _claim_resumable_state(
         self,
