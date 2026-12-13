@@ -36,6 +36,8 @@ from slimstack.checkpoints import (
     CheckpointStore,
     InMemoryCheckpointStore,
     InterruptedRunState,
+    JSONLCheckpointStore,
+    SQLiteCheckpointStore,
 )
 from slimstack.chunkers import Chunker, MarkdownChunker, RecursiveTextChunker
 from slimstack.context import reduce_context
@@ -140,6 +142,7 @@ __all__ = [
     "InMemoryVectorStore",
     "InterruptedRunState",
     "IterationEvent",
+    "JSONLCheckpointStore",
     "JsonParser",
     "KnowledgeGraphMemory",
     "LifecycleEvent",
@@ -173,6 +176,7 @@ __all__ = [
     "RecursiveTextChunker",
     "Relation",
     "Retrieval",
+    "SQLiteCheckpointStore",
     "RetrievedChunk",
     "RetryPolicy",
     "SearchResult",

@@ -5,9 +5,13 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
+import sqlite3
+import threading
 import uuid
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -362,3 +366,479 @@ class InMemoryCheckpointStore:
             raise CheckpointError(
                 f"Failed to deserialize AgentState for run_id={run_id!r}: {exc}"
             ) from exc
+
+
+class JSONLCheckpointStore:
+    """Append-only JSONL CheckpointStore for lightweight local single-process use.
+
+    Concurrency & recovery guarantees:
+    - Protected by an in-process ``asyncio.Lock``; safe for concurrent async tasks
+      within a single process. Does NOT provide cross-process or distributed locking.
+    - Uses byte-offset indexing so ordinary ``load``, ``load_state``, ``save``,
+      ``save_state``, and ``delete`` operations avoid scanning the full file.
+    - Incomplete trailing lines (without a terminating newline, e.g. from a mid-write
+      crash) are ignored on index load so earlier committed records remain intact.
+    - Complete lines containing malformed JSON or unsupported versions raise
+      ``CheckpointError`` rather than being silently discarded.
+    """
+
+    def __init__(self, directory: str | Path) -> None:
+        self.directory = Path(directory)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self._agent_file = self.directory / "agent_states.jsonl"
+        self._hitl_file = self.directory / "hitl_states.jsonl"
+        self._lock = asyncio.Lock()
+        self._agent_offsets: dict[str, int] | None = None
+        self._hitl_offsets: dict[str, int] | None = None
+
+    @staticmethod
+    def _scan_index(path: Path) -> dict[str, int]:
+        offsets: dict[str, int] = {}
+        if not path.exists():
+            return offsets
+        with path.open("rb") as f:
+            while True:
+                pos = f.tell()
+                raw_line = f.readline()
+                if not raw_line:
+                    break
+                # Ignore an incomplete trailing line caused by a crash mid-append.
+                if not raw_line.endswith(b"\n"):
+                    break
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                try:
+                    record = json.loads(stripped.decode("utf-8"))
+                except Exception as exc:
+                    raise CheckpointError(
+                        f"Corrupted JSONL record in {path.name} at offset {pos}: {exc}"
+                    ) from exc
+                if not isinstance(record, dict) or not isinstance(
+                    record.get("run_id"), str
+                ):
+                    raise CheckpointError(
+                        f"Invalid JSONL checkpoint record in {path.name} at offset {pos}."
+                    )
+                run_id = record["run_id"]
+                if record.get("__deleted__") is True:
+                    offsets.pop(run_id, None)
+                else:
+                    offsets[run_id] = pos
+        return offsets
+
+    @staticmethod
+    def _read_line_at(path: Path, offset: int) -> str:
+        with path.open("rb") as f:
+            f.seek(offset)
+            raw_line = f.readline()
+        return raw_line.decode("utf-8").strip()
+
+    @staticmethod
+    def _append_line(path: Path, payload: str) -> int:
+        data = payload.encode("utf-8") + b"\n"
+        with path.open("ab") as f:
+            pos = f.tell()
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        return pos
+
+    def _ensure_indexes_sync(self) -> tuple[dict[str, int], dict[str, int]]:
+        if self._agent_offsets is None:
+            self._agent_offsets = self._scan_index(self._agent_file)
+        if self._hitl_offsets is None:
+            self._hitl_offsets = self._scan_index(self._hitl_file)
+        return self._agent_offsets, self._hitl_offsets
+
+    def _save_hitl_sync(self, checkpoint: InterruptedRunState) -> None:
+        _, hitl_offsets = self._ensure_indexes_sync()
+        pos = self._append_line(self._hitl_file, checkpoint.model_dump_json())
+        hitl_offsets[checkpoint.run_id] = pos
+
+    def _load_hitl_sync(self, run_id: str) -> InterruptedRunState | None:
+        _, hitl_offsets = self._ensure_indexes_sync()
+        offset = hitl_offsets.get(run_id)
+        if offset is None:
+            return None
+        raw = self._read_line_at(self._hitl_file, offset)
+        try:
+            return InterruptedRunState.model_validate_json(raw)
+        except CheckpointError:
+            raise
+        except Exception as exc:
+            raise CheckpointError(
+                f"Failed to deserialize checkpoint for run_id={run_id!r}: {exc}"
+            ) from exc
+
+    def _save_state_sync(self, state: AgentState) -> None:
+        if state.checkpoint_version != CHECKPOINT_VERSION:
+            raise CheckpointError(
+                f"Unsupported checkpoint_version {state.checkpoint_version}; "
+                f"expected {CHECKPOINT_VERSION}."
+            )
+        agent_offsets, _ = self._ensure_indexes_sync()
+        existing_offset = agent_offsets.get(state.run_id)
+        if existing_offset is not None:
+            raw = self._read_line_at(self._agent_file, existing_offset)
+            try:
+                existing = AgentState.model_validate_json(raw)
+            except CheckpointError:
+                raise
+            except Exception as exc:
+                raise CheckpointError(
+                    f"Failed to deserialize AgentState for run_id={state.run_id!r}: {exc}"
+                ) from exc
+            if state.sequence <= existing.sequence:
+                raise CheckpointError(
+                    f"Stale checkpoint sequence {state.sequence} <= {existing.sequence} "
+                    f"for run_id={state.run_id!r}."
+                )
+            validate_agent_state_transition(existing.status, state.status)
+        pos = self._append_line(self._agent_file, state.model_dump_json())
+        agent_offsets[state.run_id] = pos
+
+    def _load_state_sync(self, run_id: str) -> AgentState | None:
+        agent_offsets, _ = self._ensure_indexes_sync()
+        offset = agent_offsets.get(run_id)
+        if offset is None:
+            return None
+        raw = self._read_line_at(self._agent_file, offset)
+        try:
+            return AgentState.model_validate_json(raw)
+        except CheckpointError:
+            raise
+        except Exception as exc:
+            raise CheckpointError(
+                f"Failed to deserialize AgentState for run_id={run_id!r}: {exc}"
+            ) from exc
+
+    def _delete_sync(self, run_id: str) -> bool:
+        agent_offsets, hitl_offsets = self._ensure_indexes_sync()
+        removed = False
+        tombstone = json.dumps({"run_id": run_id, "__deleted__": True})
+        if run_id in hitl_offsets:
+            self._append_line(self._hitl_file, tombstone)
+            hitl_offsets.pop(run_id, None)
+            removed = True
+        if run_id in agent_offsets:
+            self._append_line(self._agent_file, tombstone)
+            agent_offsets.pop(run_id, None)
+            removed = True
+        return removed
+
+    async def save(self, checkpoint: InterruptedRunState) -> None:
+        async with self._lock:
+            await asyncio.to_thread(self._save_hitl_sync, checkpoint)
+
+    async def load(self, run_id: str) -> InterruptedRunState | None:
+        async with self._lock:
+            return await asyncio.to_thread(self._load_hitl_sync, run_id)
+
+    async def save_state(self, state: AgentState) -> None:
+        async with self._lock:
+            await asyncio.to_thread(self._save_state_sync, state)
+
+    async def load_state(self, run_id: str) -> AgentState | None:
+        async with self._lock:
+            return await asyncio.to_thread(self._load_state_sync, run_id)
+
+    async def delete(self, run_id: str) -> bool:
+        async with self._lock:
+            return await asyncio.to_thread(self._delete_sync, run_id)
+
+
+class SQLiteCheckpointStore:
+    """SQLite-backed CheckpointStore using Python's stdlib sqlite3 via asyncio.to_thread.
+
+    Concurrency & recovery guarantees:
+    - Non-blocking on the event loop: all sqlite3 I/O runs in ``asyncio.to_thread()``.
+    - Atomic ``BEGIN IMMEDIATE`` write transactions with ``PRAGMA journal_mode=WAL``,
+      ``PRAGMA synchronous=FULL``, and ``PRAGMA busy_timeout=5000``.
+    - Enforces ``checkpoint_version``, monotonic ``sequence``, and state transitions
+      atomically inside the write transaction.
+    - Supports cross-instance and cross-process contention on the same database file
+      (with at-least-once semantics for external tools).
+    """
+
+    def __init__(self, path: str | Path) -> None:
+        self._is_memory = str(path) == ":memory:"
+        if self._is_memory:
+            self.path: Path | str = ":memory:"
+            db_target = ":memory:"
+        else:
+            p = Path(path)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            self.path = p
+            db_target = str(p)
+
+        self._async_lock = asyncio.Lock()
+        self._db_lock = threading.Lock()
+        self._closed = False
+        self._conn = sqlite3.connect(
+            db_target,
+            check_same_thread=False,
+            isolation_level=None,
+        )
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with self._db_lock:
+            cur = self._conn.cursor()
+            if not self._is_memory:
+                cur.execute("PRAGMA journal_mode=WAL;")
+            cur.execute("PRAGMA synchronous=FULL;")
+            cur.execute("PRAGMA busy_timeout=5000;")
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS hitl_checkpoints (
+                    run_id TEXT PRIMARY KEY,
+                    checkpoint_version INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS agent_state_checkpoints (
+                    run_id TEXT PRIMARY KEY,
+                    checkpoint_version INTEGER NOT NULL,
+                    sequence INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_agent_states_status "
+                "ON agent_state_checkpoints(status);"
+            )
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise CheckpointError("SQLiteCheckpointStore is closed.")
+
+    def _save_hitl_sync(self, checkpoint: InterruptedRunState) -> None:
+        with self._db_lock:
+            self._ensure_open()
+            payload = checkpoint.model_dump_json()
+            cur = self._conn.cursor()
+            try:
+                cur.execute("BEGIN IMMEDIATE;")
+                cur.execute(
+                    """
+                    INSERT INTO hitl_checkpoints (
+                        run_id, checkpoint_version, status, payload_json, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(run_id) DO UPDATE SET
+                        checkpoint_version = excluded.checkpoint_version,
+                        status = excluded.status,
+                        payload_json = excluded.payload_json,
+                        created_at = excluded.created_at,
+                        updated_at = excluded.updated_at;
+                    """,
+                    (
+                        checkpoint.run_id,
+                        checkpoint.checkpoint_version,
+                        checkpoint.status,
+                        payload,
+                        checkpoint.created_at,
+                        checkpoint.updated_at,
+                    ),
+                )
+                cur.execute("COMMIT;")
+            except CheckpointError:
+                cur.execute("ROLLBACK;")
+                raise
+            except Exception as exc:
+                try:
+                    cur.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
+                raise CheckpointError(
+                    f"Failed to save HITL checkpoint for run_id={checkpoint.run_id!r}: {exc}"
+                ) from exc
+
+    def _load_hitl_sync(self, run_id: str) -> InterruptedRunState | None:
+        with self._db_lock:
+            self._ensure_open()
+            try:
+                row = self._conn.execute(
+                    "SELECT payload_json FROM hitl_checkpoints WHERE run_id = ?;",
+                    (run_id,),
+                ).fetchone()
+            except sqlite3.Error as exc:
+                raise CheckpointError(
+                    f"Failed to load HITL checkpoint for run_id={run_id!r}: {exc}"
+                ) from exc
+        if row is None:
+            return None
+        try:
+            return InterruptedRunState.model_validate_json(row[0])
+        except CheckpointError:
+            raise
+        except Exception as exc:
+            raise CheckpointError(
+                f"Failed to deserialize checkpoint for run_id={run_id!r}: {exc}"
+            ) from exc
+
+    def _save_state_sync(self, state: AgentState) -> None:
+        if state.checkpoint_version != CHECKPOINT_VERSION:
+            raise CheckpointError(
+                f"Unsupported checkpoint_version {state.checkpoint_version}; "
+                f"expected {CHECKPOINT_VERSION}."
+            )
+        with self._db_lock:
+            self._ensure_open()
+            payload = state.model_dump_json()
+            cur = self._conn.cursor()
+            try:
+                cur.execute("BEGIN IMMEDIATE;")
+                row = cur.execute(
+                    "SELECT sequence, status, payload_json "
+                    "FROM agent_state_checkpoints WHERE run_id = ?;",
+                    (state.run_id,),
+                ).fetchone()
+                if row is not None:
+                    try:
+                        existing = AgentState.model_validate_json(row[2])
+                    except CheckpointError:
+                        raise
+                    except Exception as exc:
+                        raise CheckpointError(
+                            f"Failed to deserialize AgentState for run_id={state.run_id!r}: {exc}"
+                        ) from exc
+                    if state.sequence <= existing.sequence:
+                        raise CheckpointError(
+                            f"Stale checkpoint sequence {state.sequence} <= {existing.sequence} "
+                            f"for run_id={state.run_id!r}."
+                        )
+                    validate_agent_state_transition(existing.status, state.status)
+                cur.execute(
+                    """
+                    INSERT INTO agent_state_checkpoints (
+                        run_id, checkpoint_version, sequence, status, payload_json, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(run_id) DO UPDATE SET
+                        checkpoint_version = excluded.checkpoint_version,
+                        sequence = excluded.sequence,
+                        status = excluded.status,
+                        payload_json = excluded.payload_json,
+                        created_at = excluded.created_at,
+                        updated_at = excluded.updated_at;
+                    """,
+                    (
+                        state.run_id,
+                        state.checkpoint_version,
+                        state.sequence,
+                        state.status,
+                        payload,
+                        state.created_at,
+                        state.updated_at,
+                    ),
+                )
+                cur.execute("COMMIT;")
+            except CheckpointError:
+                try:
+                    cur.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
+                raise
+            except Exception as exc:
+                try:
+                    cur.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
+                raise CheckpointError(
+                    f"Failed to save AgentState for run_id={state.run_id!r}: {exc}"
+                ) from exc
+
+    def _load_state_sync(self, run_id: str) -> AgentState | None:
+        with self._db_lock:
+            self._ensure_open()
+            try:
+                row = self._conn.execute(
+                    "SELECT payload_json FROM agent_state_checkpoints WHERE run_id = ?;",
+                    (run_id,),
+                ).fetchone()
+            except sqlite3.Error as exc:
+                raise CheckpointError(
+                    f"Failed to load AgentState for run_id={run_id!r}: {exc}"
+                ) from exc
+        if row is None:
+            return None
+        try:
+            return AgentState.model_validate_json(row[0])
+        except CheckpointError:
+            raise
+        except Exception as exc:
+            raise CheckpointError(
+                f"Failed to deserialize AgentState for run_id={run_id!r}: {exc}"
+            ) from exc
+
+    def _delete_sync(self, run_id: str) -> bool:
+        with self._db_lock:
+            self._ensure_open()
+            cur = self._conn.cursor()
+            try:
+                cur.execute("BEGIN IMMEDIATE;")
+                c1 = cur.execute(
+                    "DELETE FROM hitl_checkpoints WHERE run_id = ?;",
+                    (run_id,),
+                ).rowcount
+                c2 = cur.execute(
+                    "DELETE FROM agent_state_checkpoints WHERE run_id = ?;",
+                    (run_id,),
+                ).rowcount
+                cur.execute("COMMIT;")
+                return (c1 + c2) > 0
+            except Exception as exc:
+                try:
+                    cur.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
+                raise CheckpointError(
+                    f"Failed to delete checkpoint for run_id={run_id!r}: {exc}"
+                ) from exc
+
+    def _close_sync(self) -> None:
+        with self._db_lock:
+            if not self._closed:
+                self._conn.close()
+                self._closed = True
+
+    async def save(self, checkpoint: InterruptedRunState) -> None:
+        async with self._async_lock:
+            await asyncio.to_thread(self._save_hitl_sync, checkpoint)
+
+    async def load(self, run_id: str) -> InterruptedRunState | None:
+        async with self._async_lock:
+            return await asyncio.to_thread(self._load_hitl_sync, run_id)
+
+    async def save_state(self, state: AgentState) -> None:
+        async with self._async_lock:
+            await asyncio.to_thread(self._save_state_sync, state)
+
+    async def load_state(self, run_id: str) -> AgentState | None:
+        async with self._async_lock:
+            return await asyncio.to_thread(self._load_state_sync, run_id)
+
+    async def delete(self, run_id: str) -> bool:
+        async with self._async_lock:
+            return await asyncio.to_thread(self._delete_sync, run_id)
+
+    async def close(self) -> None:
+        """Close the underlying SQLite connection (idempotent)."""
+        async with self._async_lock:
+            await asyncio.to_thread(self._close_sync)
+
+    async def __aenter__(self) -> SQLiteCheckpointStore:
+        return self
+
+    async def __aexit__(self, *_: Any) -> None:
+        await self.close()
