@@ -9,7 +9,7 @@ import os
 import sqlite3
 import threading
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -347,6 +347,45 @@ def _sort_and_paginate_summaries(
     return summaries
 
 
+PROTECTED_CHECKPOINT_STATUSES: frozenset[CheckpointStatus] = frozenset(
+    {"running", "resuming", "awaiting_approval"}
+)
+TERMINAL_CLEANUP_STATUSES: frozenset[CheckpointStatus] = frozenset(
+    {"completed", "rejected", "cancelled", "failed"}
+)
+
+
+def _ensure_deletable_status(
+    run_id: str,
+    status: CheckpointStatus,
+    *,
+    force: bool,
+) -> None:
+    if not force and status in PROTECTED_CHECKPOINT_STATUSES:
+        raise CheckpointError(
+            f"Cannot delete active or approval-pending checkpoint for "
+            f"run_id={run_id!r} (status={status!r}); pass force=True to override."
+        )
+
+
+def _resolve_cleanup_statuses(
+    statuses: Collection[CheckpointStatus] | None,
+    *,
+    force: bool,
+) -> frozenset[CheckpointStatus]:
+    if statuses is None:
+        return TERMINAL_CLEANUP_STATUSES
+    target = frozenset(statuses)
+    if not force:
+        protected = sorted(target & PROTECTED_CHECKPOINT_STATUSES)
+        if protected:
+            raise CheckpointError(
+                f"Cannot cleanup active or approval-pending statuses {protected}; "
+                "pass force=True to override."
+            )
+    return target
+
+
 @runtime_checkable
 class CheckpointStore(Protocol):
     """Persistence protocol for saving, loading, and deleting run checkpoints."""
@@ -490,6 +529,89 @@ class InMemoryCheckpointStore:
             if status is None or cp.status == status:
                 summaries.append(_summarize_hitl(cp))
         return _sort_and_paginate_summaries(summaries, limit=limit, offset=offset)
+
+    async def delete_run(
+        self,
+        run_id: str,
+        *,
+        force: bool = False,
+        include_hitl: bool = True,
+    ) -> bool:
+        """Delete a run's AgentState (and optionally HITL checkpoint), protecting active states."""
+        async with self._lock:
+            raw_state = self._states.get(run_id)
+            raw_hitl = self._data.get(run_id) if include_hitl else None
+            if raw_state is None and raw_hitl is None:
+                return False
+            if raw_state is not None:
+                try:
+                    state = AgentState.model_validate_json(raw_state)
+                except CheckpointError:
+                    raise
+                except Exception as exc:
+                    raise CheckpointError(
+                        f"Failed to deserialize AgentState for run_id={run_id!r}: {exc}"
+                    ) from exc
+                _ensure_deletable_status(run_id, state.status, force=force)
+            if raw_hitl is not None:
+                try:
+                    cp = InterruptedRunState.model_validate_json(raw_hitl)
+                except CheckpointError:
+                    raise
+                except Exception as exc:
+                    raise CheckpointError(
+                        f"Failed to deserialize checkpoint for run_id={run_id!r}: {exc}"
+                    ) from exc
+                _ensure_deletable_status(run_id, cp.status, force=force)
+            removed_state = self._states.pop(run_id, None) is not None
+            removed_hitl = self._data.pop(run_id, None) is not None if include_hitl else False
+            return removed_state or removed_hitl
+
+    async def delete_hitl_checkpoint(
+        self,
+        run_id: str,
+        *,
+        force: bool = False,
+    ) -> bool:
+        """Delete only the HITL InterruptedRunState for run_id, protecting active states."""
+        async with self._lock:
+            raw_hitl = self._data.get(run_id)
+            if raw_hitl is None:
+                return False
+            try:
+                cp = InterruptedRunState.model_validate_json(raw_hitl)
+            except CheckpointError:
+                raise
+            except Exception as exc:
+                raise CheckpointError(
+                    f"Failed to deserialize checkpoint for run_id={run_id!r}: {exc}"
+                ) from exc
+            _ensure_deletable_status(run_id, cp.status, force=force)
+            return self._data.pop(run_id, None) is not None
+
+    async def cleanup(
+        self,
+        *,
+        statuses: Collection[CheckpointStatus] | None = None,
+        force: bool = False,
+    ) -> int:
+        """Delete checkpoints matching target statuses (defaults to terminal/error states)."""
+        target = _resolve_cleanup_statuses(statuses, force=force)
+        if not target:
+            return 0
+        async with self._lock:
+            removed = 0
+            for run_id, raw in list(self._states.items()):
+                state = AgentState.model_validate_json(raw)
+                if state.status in target:
+                    del self._states[run_id]
+                    removed += 1
+            for run_id, raw in list(self._data.items()):
+                cp = InterruptedRunState.model_validate_json(raw)
+                if cp.status in target:
+                    del self._data[run_id]
+                    removed += 1
+            return removed
 
 
 class JSONLCheckpointStore:
@@ -687,6 +809,89 @@ class JSONLCheckpointStore:
                 summaries.append(_summarize_hitl(cp))
         return _sort_and_paginate_summaries(summaries, limit=limit, offset=offset)
 
+    async def delete_run(
+        self,
+        run_id: str,
+        *,
+        force: bool = False,
+        include_hitl: bool = True,
+    ) -> bool:
+        """Delete a run's AgentState (and optionally HITL checkpoint), protecting active states."""
+        async with self._lock:
+            raw_state = self._states.get(run_id)
+            raw_hitl = self._data.get(run_id) if include_hitl else None
+            if raw_state is None and raw_hitl is None:
+                return False
+            if raw_state is not None:
+                try:
+                    state = AgentState.model_validate_json(raw_state)
+                except CheckpointError:
+                    raise
+                except Exception as exc:
+                    raise CheckpointError(
+                        f"Failed to deserialize AgentState for run_id={run_id!r}: {exc}"
+                    ) from exc
+                _ensure_deletable_status(run_id, state.status, force=force)
+            if raw_hitl is not None:
+                try:
+                    cp = InterruptedRunState.model_validate_json(raw_hitl)
+                except CheckpointError:
+                    raise
+                except Exception as exc:
+                    raise CheckpointError(
+                        f"Failed to deserialize checkpoint for run_id={run_id!r}: {exc}"
+                    ) from exc
+                _ensure_deletable_status(run_id, cp.status, force=force)
+            removed_state = self._states.pop(run_id, None) is not None
+            removed_hitl = self._data.pop(run_id, None) is not None if include_hitl else False
+            return removed_state or removed_hitl
+
+    async def delete_hitl_checkpoint(
+        self,
+        run_id: str,
+        *,
+        force: bool = False,
+    ) -> bool:
+        """Delete only the HITL InterruptedRunState for run_id, protecting active states."""
+        async with self._lock:
+            raw_hitl = self._data.get(run_id)
+            if raw_hitl is None:
+                return False
+            try:
+                cp = InterruptedRunState.model_validate_json(raw_hitl)
+            except CheckpointError:
+                raise
+            except Exception as exc:
+                raise CheckpointError(
+                    f"Failed to deserialize checkpoint for run_id={run_id!r}: {exc}"
+                ) from exc
+            _ensure_deletable_status(run_id, cp.status, force=force)
+            return self._data.pop(run_id, None) is not None
+
+    async def cleanup(
+        self,
+        *,
+        statuses: Collection[CheckpointStatus] | None = None,
+        force: bool = False,
+    ) -> int:
+        """Delete checkpoints matching target statuses (defaults to terminal/error states)."""
+        target = _resolve_cleanup_statuses(statuses, force=force)
+        if not target:
+            return 0
+        async with self._lock:
+            removed = 0
+            for run_id, raw in list(self._states.items()):
+                state = AgentState.model_validate_json(raw)
+                if state.status in target:
+                    del self._states[run_id]
+                    removed += 1
+            for run_id, raw in list(self._data.items()):
+                cp = InterruptedRunState.model_validate_json(raw)
+                if cp.status in target:
+                    del self._data[run_id]
+                    removed += 1
+            return removed
+
     def _delete_sync(self, run_id: str) -> bool:
         agent_offsets, hitl_offsets = self._ensure_indexes_sync()
         removed = False
@@ -782,6 +987,136 @@ class JSONLCheckpointStore:
         async with self._lock:
             summaries = await asyncio.to_thread(self._list_checkpoints_sync, status)
         return _sort_and_paginate_summaries(summaries, limit=limit, offset=offset)
+
+    def _delete_run_sync(
+        self,
+        run_id: str,
+        *,
+        force: bool,
+        include_hitl: bool,
+    ) -> bool:
+        agent_offsets, hitl_offsets = self._ensure_indexes_sync()
+        state_pos = agent_offsets.get(run_id)
+        hitl_pos = hitl_offsets.get(run_id) if include_hitl else None
+        if state_pos is None and hitl_pos is None:
+            return False
+        if state_pos is not None:
+            raw = self._read_line_at(self._agent_file, state_pos)
+            try:
+                state = AgentState.model_validate_json(raw)
+            except CheckpointError:
+                raise
+            except Exception as exc:
+                raise CheckpointError(
+                    f"Failed to deserialize AgentState for run_id={run_id!r}: {exc}"
+                ) from exc
+            _ensure_deletable_status(run_id, state.status, force=force)
+        if hitl_pos is not None:
+            raw = self._read_line_at(self._hitl_file, hitl_pos)
+            try:
+                cp = InterruptedRunState.model_validate_json(raw)
+            except CheckpointError:
+                raise
+            except Exception as exc:
+                raise CheckpointError(
+                    f"Failed to deserialize checkpoint for run_id={run_id!r}: {exc}"
+                ) from exc
+            _ensure_deletable_status(run_id, cp.status, force=force)
+        tombstone = json.dumps({"run_id": run_id, "__deleted__": True})
+        removed = False
+        if state_pos is not None:
+            self._append_line(self._agent_file, tombstone)
+            agent_offsets.pop(run_id, None)
+            removed = True
+        if hitl_pos is not None:
+            self._append_line(self._hitl_file, tombstone)
+            hitl_offsets.pop(run_id, None)
+            removed = True
+        return removed
+
+    def _delete_hitl_sync(self, run_id: str, *, force: bool) -> bool:
+        _, hitl_offsets = self._ensure_indexes_sync()
+        hitl_pos = hitl_offsets.get(run_id)
+        if hitl_pos is None:
+            return False
+        raw = self._read_line_at(self._hitl_file, hitl_pos)
+        try:
+            cp = InterruptedRunState.model_validate_json(raw)
+        except CheckpointError:
+            raise
+        except Exception as exc:
+            raise CheckpointError(
+                f"Failed to deserialize checkpoint for run_id={run_id!r}: {exc}"
+            ) from exc
+        _ensure_deletable_status(run_id, cp.status, force=force)
+        tombstone = json.dumps({"run_id": run_id, "__deleted__": True})
+        self._append_line(self._hitl_file, tombstone)
+        hitl_offsets.pop(run_id, None)
+        return True
+
+    def _cleanup_sync(self, target: frozenset[CheckpointStatus]) -> int:
+        agent_offsets, hitl_offsets = self._ensure_indexes_sync()
+        removed = 0
+        for run_id, pos in list(agent_offsets.items()):
+            raw = self._read_line_at(self._agent_file, pos)
+            state = AgentState.model_validate_json(raw)
+            if state.status in target:
+                self._append_line(
+                    self._agent_file, json.dumps({"run_id": run_id, "__deleted__": True})
+                )
+                agent_offsets.pop(run_id, None)
+                removed += 1
+        for run_id, pos in list(hitl_offsets.items()):
+            raw = self._read_line_at(self._hitl_file, pos)
+            cp = InterruptedRunState.model_validate_json(raw)
+            if cp.status in target:
+                self._append_line(
+                    self._hitl_file, json.dumps({"run_id": run_id, "__deleted__": True})
+                )
+                hitl_offsets.pop(run_id, None)
+                removed += 1
+        return removed
+
+    async def delete_run(
+        self,
+        run_id: str,
+        *,
+        force: bool = False,
+        include_hitl: bool = True,
+    ) -> bool:
+        """Delete a run's AgentState (and optionally HITL checkpoint) via tombstones."""
+        async with self._lock:
+            return await asyncio.to_thread(
+                self._delete_run_sync,
+                run_id,
+                force=force,
+                include_hitl=include_hitl,
+            )
+
+    async def delete_hitl_checkpoint(
+        self,
+        run_id: str,
+        *,
+        force: bool = False,
+    ) -> bool:
+        """Delete only the HITL InterruptedRunState for run_id via tombstone."""
+        async with self._lock:
+            return await asyncio.to_thread(
+                self._delete_hitl_sync, run_id, force=force
+            )
+
+    async def cleanup(
+        self,
+        *,
+        statuses: Collection[CheckpointStatus] | None = None,
+        force: bool = False,
+    ) -> int:
+        """Append tombstones for checkpoints matching target statuses."""
+        target = _resolve_cleanup_statuses(statuses, force=force)
+        if not target:
+            return 0
+        async with self._lock:
+            return await asyncio.to_thread(self._cleanup_sync, target)
 
 
 class SQLiteCheckpointStore:
@@ -1067,6 +1402,89 @@ class SQLiteCheckpointStore:
                 summaries.append(_summarize_hitl(cp))
         return _sort_and_paginate_summaries(summaries, limit=limit, offset=offset)
 
+    async def delete_run(
+        self,
+        run_id: str,
+        *,
+        force: bool = False,
+        include_hitl: bool = True,
+    ) -> bool:
+        """Delete a run's AgentState (and optionally HITL checkpoint), protecting active states."""
+        async with self._lock:
+            raw_state = self._states.get(run_id)
+            raw_hitl = self._data.get(run_id) if include_hitl else None
+            if raw_state is None and raw_hitl is None:
+                return False
+            if raw_state is not None:
+                try:
+                    state = AgentState.model_validate_json(raw_state)
+                except CheckpointError:
+                    raise
+                except Exception as exc:
+                    raise CheckpointError(
+                        f"Failed to deserialize AgentState for run_id={run_id!r}: {exc}"
+                    ) from exc
+                _ensure_deletable_status(run_id, state.status, force=force)
+            if raw_hitl is not None:
+                try:
+                    cp = InterruptedRunState.model_validate_json(raw_hitl)
+                except CheckpointError:
+                    raise
+                except Exception as exc:
+                    raise CheckpointError(
+                        f"Failed to deserialize checkpoint for run_id={run_id!r}: {exc}"
+                    ) from exc
+                _ensure_deletable_status(run_id, cp.status, force=force)
+            removed_state = self._states.pop(run_id, None) is not None
+            removed_hitl = self._data.pop(run_id, None) is not None if include_hitl else False
+            return removed_state or removed_hitl
+
+    async def delete_hitl_checkpoint(
+        self,
+        run_id: str,
+        *,
+        force: bool = False,
+    ) -> bool:
+        """Delete only the HITL InterruptedRunState for run_id, protecting active states."""
+        async with self._lock:
+            raw_hitl = self._data.get(run_id)
+            if raw_hitl is None:
+                return False
+            try:
+                cp = InterruptedRunState.model_validate_json(raw_hitl)
+            except CheckpointError:
+                raise
+            except Exception as exc:
+                raise CheckpointError(
+                    f"Failed to deserialize checkpoint for run_id={run_id!r}: {exc}"
+                ) from exc
+            _ensure_deletable_status(run_id, cp.status, force=force)
+            return self._data.pop(run_id, None) is not None
+
+    async def cleanup(
+        self,
+        *,
+        statuses: Collection[CheckpointStatus] | None = None,
+        force: bool = False,
+    ) -> int:
+        """Delete checkpoints matching target statuses (defaults to terminal/error states)."""
+        target = _resolve_cleanup_statuses(statuses, force=force)
+        if not target:
+            return 0
+        async with self._lock:
+            removed = 0
+            for run_id, raw in list(self._states.items()):
+                state = AgentState.model_validate_json(raw)
+                if state.status in target:
+                    del self._states[run_id]
+                    removed += 1
+            for run_id, raw in list(self._data.items()):
+                cp = InterruptedRunState.model_validate_json(raw)
+                if cp.status in target:
+                    del self._data[run_id]
+                    removed += 1
+            return removed
+
     def _delete_sync(self, run_id: str) -> bool:
         with self._db_lock:
             self._ensure_open()
@@ -1213,6 +1631,167 @@ class SQLiteCheckpointStore:
         """Close the underlying SQLite connection (idempotent)."""
         async with self._async_lock:
             await asyncio.to_thread(self._close_sync)
+
+    def _delete_run_sync(
+        self,
+        run_id: str,
+        *,
+        force: bool,
+        include_hitl: bool,
+    ) -> bool:
+        with self._db_lock:
+            self._ensure_open()
+            cur = self._conn.cursor()
+            try:
+                cur.execute("BEGIN IMMEDIATE;")
+                state_row = cur.execute(
+                    "SELECT status FROM agent_state_checkpoints WHERE run_id = ?;",
+                    (run_id,),
+                ).fetchone()
+                hitl_row = (
+                    cur.execute(
+                        "SELECT status FROM hitl_checkpoints WHERE run_id = ?;",
+                        (run_id,),
+                    ).fetchone()
+                    if include_hitl
+                    else None
+                )
+                if state_row is None and hitl_row is None:
+                    cur.execute("COMMIT;")
+                    return False
+                if state_row is not None:
+                    _ensure_deletable_status(run_id, state_row[0], force=force)
+                if hitl_row is not None:
+                    _ensure_deletable_status(run_id, hitl_row[0], force=force)
+                c1 = cur.execute(
+                    "DELETE FROM agent_state_checkpoints WHERE run_id = ?;",
+                    (run_id,),
+                ).rowcount
+                c2 = (
+                    cur.execute(
+                        "DELETE FROM hitl_checkpoints WHERE run_id = ?;",
+                        (run_id,),
+                    ).rowcount
+                    if include_hitl
+                    else 0
+                )
+                cur.execute("COMMIT;")
+                return (c1 + c2) > 0
+            except CheckpointError:
+                try:
+                    cur.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
+                raise
+            except Exception as exc:
+                try:
+                    cur.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
+                raise CheckpointError(
+                    f"Failed to delete checkpoint for run_id={run_id!r}: {exc}"
+                ) from exc
+
+    def _delete_hitl_sync(self, run_id: str, *, force: bool) -> bool:
+        with self._db_lock:
+            self._ensure_open()
+            cur = self._conn.cursor()
+            try:
+                cur.execute("BEGIN IMMEDIATE;")
+                hitl_row = cur.execute(
+                    "SELECT status FROM hitl_checkpoints WHERE run_id = ?;",
+                    (run_id,),
+                ).fetchone()
+                if hitl_row is None:
+                    cur.execute("COMMIT;")
+                    return False
+                _ensure_deletable_status(run_id, hitl_row[0], force=force)
+                removed = cur.execute(
+                    "DELETE FROM hitl_checkpoints WHERE run_id = ?;",
+                    (run_id,),
+                ).rowcount
+                cur.execute("COMMIT;")
+                return removed > 0
+            except CheckpointError:
+                try:
+                    cur.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
+                raise
+            except Exception as exc:
+                try:
+                    cur.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
+                raise CheckpointError(
+                    f"Failed to delete HITL checkpoint for run_id={run_id!r}: {exc}"
+                ) from exc
+
+    def _cleanup_sync(self, target: frozenset[CheckpointStatus]) -> int:
+        with self._db_lock:
+            self._ensure_open()
+            placeholders = ", ".join("?" for _ in target)
+            params = tuple(sorted(target))
+            cur = self._conn.cursor()
+            try:
+                cur.execute("BEGIN IMMEDIATE;")
+                c1 = cur.execute(
+                    f"DELETE FROM agent_state_checkpoints WHERE status IN ({placeholders});",
+                    params,
+                ).rowcount
+                c2 = cur.execute(
+                    f"DELETE FROM hitl_checkpoints WHERE status IN ({placeholders});",
+                    params,
+                ).rowcount
+                cur.execute("COMMIT;")
+                return c1 + c2
+            except Exception as exc:
+                try:
+                    cur.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
+                raise CheckpointError(f"Failed to cleanup checkpoints: {exc}") from exc
+
+    async def delete_run(
+        self,
+        run_id: str,
+        *,
+        force: bool = False,
+        include_hitl: bool = True,
+    ) -> bool:
+        """Atomically delete a run's AgentState (and optionally HITL checkpoint)."""
+        async with self._async_lock:
+            return await asyncio.to_thread(
+                self._delete_run_sync,
+                run_id,
+                force=force,
+                include_hitl=include_hitl,
+            )
+
+    async def delete_hitl_checkpoint(
+        self,
+        run_id: str,
+        *,
+        force: bool = False,
+    ) -> bool:
+        """Atomically delete only the HITL InterruptedRunState for run_id."""
+        async with self._async_lock:
+            return await asyncio.to_thread(
+                self._delete_hitl_sync, run_id, force=force
+            )
+
+    async def cleanup(
+        self,
+        *,
+        statuses: Collection[CheckpointStatus] | None = None,
+        force: bool = False,
+    ) -> int:
+        """Atomically delete checkpoints matching target statuses."""
+        target = _resolve_cleanup_statuses(statuses, force=force)
+        if not target:
+            return 0
+        async with self._async_lock:
+            return await asyncio.to_thread(self._cleanup_sync, target)
 
     async def __aenter__(self) -> SQLiteCheckpointStore:
         return self
