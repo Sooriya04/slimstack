@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Sequence
-from datetime import datetime, timezone
+import uuid
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timedelta, timezone
 from typing import Any, Literal, Protocol, runtime_checkable
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from slimstack.hitl import ApprovalResponse, PendingToolCall
-from slimstack.types.messages import Message
+from slimstack.types.messages import Message, ToolCall
 
 CHECKPOINT_VERSION = 1
 
@@ -95,6 +96,97 @@ def verify_checkpoint_tools(checkpoint: InterruptedRunState, tools: Any) -> None
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _validate_utc_timestamp(value: str, field_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field_name} must be a non-empty UTC ISO-8601 string.")
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError(f"{field_name} is not a valid ISO-8601 timestamp: {exc}") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
+        raise ValueError(f"{field_name} must be timezone-aware in UTC.")
+    return value
+
+
+class AgentState(BaseModel):
+    """Immutable, JSON-serializable snapshot of an Agent execution."""
+
+    model_config = ConfigDict(frozen=True)
+
+    run_id: str = Field(default_factory=lambda: uuid.uuid4().hex, min_length=1)
+    status: CheckpointStatus = "running"
+    iteration: int = Field(default=0, ge=0)
+    messages: tuple[Message, ...] = ()
+    turn_messages: tuple[Message, ...] = ()
+    pending_tool_calls: tuple[ToolCall, ...] = ()
+    completed_tool_results: tuple[tuple[str, Message], ...] = ()
+    tool_executions: int = Field(default=0, ge=0)
+    created_at: str = Field(default_factory=_utc_now_iso)
+    updated_at: str = Field(default_factory=_utc_now_iso)
+
+    @field_validator("iteration", "tool_executions", mode="before")
+    @classmethod
+    def _reject_bool_counts(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("Execution counter must be an integer, not bool.")
+        return value
+
+    @field_validator("completed_tool_results", mode="before")
+    @classmethod
+    def _normalize_completed_results(cls, value: Any) -> Any:
+        if isinstance(value, Mapping):
+            return tuple(value.items())
+        return value
+
+    @field_validator("created_at", "updated_at", mode="after")
+    @classmethod
+    def _validate_timestamps(cls, value: str, info: Any) -> str:
+        return _validate_utc_timestamp(value, info.field_name)
+
+    @model_validator(mode="after")
+    def _validate_state_consistency(self) -> AgentState:
+        pending_ids: list[str] = []
+        seen_pending: set[str] = set()
+        for tc in self.pending_tool_calls:
+            if tc.id in seen_pending:
+                raise ValueError(f"Duplicate pending tool_call_id: {tc.id!r}.")
+            seen_pending.add(tc.id)
+            pending_ids.append(tc.id)
+
+        seen_completed: set[str] = set()
+        for tc_id, msg in self.completed_tool_results:
+            if not tc_id:
+                raise ValueError("completed_tool_results keys must be non-empty.")
+            if tc_id in seen_completed:
+                raise ValueError(f"Duplicate completed tool_call_id: {tc_id!r}.")
+            if msg.role != "tool":
+                raise ValueError(
+                    f"completed_tool_results[{tc_id!r}] must have role='tool', got {msg.role!r}."
+                )
+            if msg.tool_call_id is not None and msg.tool_call_id != tc_id:
+                raise ValueError(
+                    f"completed_tool_results[{tc_id!r}] message tool_call_id "
+                    f"({msg.tool_call_id!r}) does not match key."
+                )
+            seen_completed.add(tc_id)
+
+        overlap = seen_pending.intersection(seen_completed)
+        if overlap:
+            raise ValueError(
+                f"Tool calls cannot be both pending and completed: {sorted(overlap)}."
+            )
+
+        if self.status == "awaiting_approval" and not self.pending_tool_calls:
+            raise ValueError(
+                "AgentState with status='awaiting_approval' must have pending_tool_calls."
+            )
+        if self.status == "completed" and self.pending_tool_calls:
+            raise ValueError(
+                "AgentState with status='completed' cannot have pending_tool_calls."
+            )
+        return self
 
 
 class InterruptedRunState(BaseModel):

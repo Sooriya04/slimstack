@@ -30,6 +30,7 @@ from slimstack.events import (
 )
 from slimstack.checkpoints import (
     CHECKPOINT_VERSION,
+    AgentState,
     CheckpointError,
     CheckpointStatus,
     CheckpointStore,
@@ -106,6 +107,7 @@ __all__ = [
     "AgentEndEvent",
     "AgentResult",
     "AgentStartEvent",
+    "AgentState",
     "AgentTerminationError",
     "AgentTimeoutError",
     "ApprovalDecision",

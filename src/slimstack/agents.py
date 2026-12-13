@@ -9,7 +9,7 @@ import math
 import time
 import uuid
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from typing import Any, Callable, Literal
 
@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict
 
 from slimstack._http import _validate_timeout
 from slimstack.checkpoints import (
+    AgentState,
     CheckpointError,
     CheckpointStatus,
     CheckpointStore,
@@ -943,6 +944,34 @@ class Agent:
             await _aemit_event(
                 AgentEndEvent(run_id=run_id, iterations=progress[0], status=status)
             )
+
+    def _build_agent_state(
+        self,
+        *,
+        run_id: str,
+        status: CheckpointStatus,
+        iteration: int,
+        messages: Sequence[Message],
+        turn_messages: Sequence[Message],
+        pending_tool_calls: Sequence[ToolCall] = (),
+        completed_tool_results: Sequence[tuple[str, Message]] | Mapping[str, Message] = (),
+        tool_executions: int = 0,
+        created_at: str | None = None,
+    ) -> AgentState:
+        """Build an immutable AgentState snapshot from active run/astream loop variables."""
+        now = _utc_now_iso()
+        return AgentState(
+            run_id=run_id,
+            status=status,
+            iteration=iteration,
+            messages=tuple(messages),
+            turn_messages=tuple(turn_messages),
+            pending_tool_calls=tuple(pending_tool_calls),
+            completed_tool_results=completed_tool_results,  # type: ignore[arg-type]
+            tool_executions=tool_executions,
+            created_at=created_at or now,
+            updated_at=now,
+        )
 
     async def _save_checkpoint(
         self,
