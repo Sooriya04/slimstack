@@ -219,6 +219,9 @@ async def test_callbacks_hitl_and_checkpoint_resume_with_delegation(tmp_path: Pa
     assert "on_tool_start" in events
     assert "on_tool_end" in events
     assert "on_agent_end" in events
+    # Parent callbacks also observe child AgentStartEvent & AgentEndEvent
+    assert events.count("on_agent_start") == 2
+    assert events.count("on_agent_end") == 2
 
     # 2. HITL requires_approval on Agent.as_tool() pauses parent and resumes via SQLiteCheckpointStore
     db_path = tmp_path / "hitl_delegation.db"

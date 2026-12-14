@@ -686,8 +686,11 @@ class Agent:
     def _scoped_callbacks(
         self, callbacks: Sequence[CallbackLike] | None
     ) -> tuple[Callable[[Any], Any], ...]:
+        inherited = _callback_handlers.get()
         extra = _resolve_callbacks(callbacks)
-        return (*self.callbacks, *extra) if extra else self.callbacks
+        if not inherited and not extra:
+            return self.callbacks
+        return tuple(dict.fromkeys((*inherited, *self.callbacks, *extra)))
 
     async def run(
         self,

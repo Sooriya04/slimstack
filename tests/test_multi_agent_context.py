@@ -140,6 +140,47 @@ async def test_concurrent_shared_memory_writes_and_rollback_safety() -> None:
 
 
 @pytest.mark.asyncio
+async def test_slotted_non_weakref_memory_still_serialized() -> None:
+    class SlottedMemory:
+        __slots__ = ("_messages", "entered", "release")
+
+        def __init__(self) -> None:
+            self._messages: list[Message] = []
+            self.entered = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def get_messages(self) -> list[Message]:
+            return list(self._messages)
+
+        async def add(self, msg: Message) -> None:
+            if msg.content == "s1":
+                self.entered.set()
+                await self.release.wait()
+            if msg.content == "boom":
+                raise RuntimeError("fail")
+            self._messages.append(msg)
+
+    sm = SlottedMemory()
+    t1 = asyncio.create_task(
+        persist_memory_turn(
+            sm, [Message(role="user", content="s1"), Message(role="assistant", content="s2")]
+        )
+    )
+    await sm.entered.wait()
+    t2 = asyncio.create_task(
+        persist_memory_turn(
+            sm, [Message(role="user", content="b1"), Message(role="assistant", content="boom")]
+        )
+    )
+    await asyncio.sleep(0.01)
+    sm.release.set()
+    await t1
+    with pytest.raises(MemoryOperationError):
+        await t2
+    assert [m.content for m in sm._messages] == ["s1", "s2"]
+
+
+@pytest.mark.asyncio
 async def test_context_passing_immutability_and_parallel_isolation() -> None:
     caller_ctx_list = [Message(role="system", content="Global rule.")]
     caller_ctx_dict = {"env": "prod", "tenant": "acme"}

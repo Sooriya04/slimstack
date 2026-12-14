@@ -194,10 +194,12 @@ class MemoryOperationError(RuntimeError):
 
 
 _memory_locks: WeakKeyDictionary[Any, asyncio.Lock] = WeakKeyDictionary()
+_fallback_memory_lock: asyncio.Lock | None = None
 
 
 def _get_memory_lock(memory: Any) -> asyncio.Lock | None:
     """Return a per-instance asyncio.Lock for a Memory object without leaking references."""
+    global _fallback_memory_lock
     if memory is None:
         return None
     try:
@@ -207,7 +209,9 @@ def _get_memory_lock(memory: Any) -> asyncio.Lock | None:
             _memory_locks[memory] = lock
         return lock
     except TypeError:
-        return None
+        if _fallback_memory_lock is None:
+            _fallback_memory_lock = asyncio.Lock()
+        return _fallback_memory_lock
 
 
 async def _load_memory_messages_unlocked(memory: Any) -> list[Message]:
