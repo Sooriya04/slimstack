@@ -948,6 +948,47 @@ class InMemoryCheckpointStore:
                 deleted_run_ids=tuple(dict.fromkeys([*del_states, *del_hitl])),
             )
 
+    def _compact_file_sync(
+        self, path: Path, offsets: dict[str, int]
+    ) -> int:
+        if not path.exists():
+            return 0
+        old_lines = 0
+        with path.open("rb") as f:
+            for raw_line in f:
+                if raw_line.strip():
+                    old_lines += 1
+
+        new_offsets: dict[str, int] = {}
+        tmp_path = path.with_suffix(".jsonl.tmp")
+        with tmp_path.open("wb") as out:
+            for run_id, pos in offsets.items():
+                line = self._read_line_at(path, pos)
+                data = line.encode("utf-8") + b"\n"
+                new_pos = out.tell()
+                out.write(data)
+                new_offsets[run_id] = new_pos
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp_path, path)
+        offsets.clear()
+        offsets.update(new_offsets)
+        return max(0, old_lines - len(new_offsets))
+
+    async def compact(self) -> int:
+        """Rewrite JSONL files to remove superseded records and tombstones.
+
+        Returns the number of obsolete lines reclaimed.
+        """
+        async with self._lock:
+            def _do_compact() -> int:
+                agent_offsets, hitl_offsets = self._ensure_indexes_sync()
+                reclaimed = self._compact_file_sync(self._agent_file, agent_offsets)
+                reclaimed += self._compact_file_sync(self._hitl_file, hitl_offsets)
+                return reclaimed
+
+            return await asyncio.to_thread(_do_compact)
+
     async def list_abandoned_runs(
         self,
         *,
@@ -1400,6 +1441,47 @@ class JSONLCheckpointStore:
                 states.append(state)
         return states
 
+    def _compact_file_sync(
+        self, path: Path, offsets: dict[str, int]
+    ) -> int:
+        if not path.exists():
+            return 0
+        old_lines = 0
+        with path.open("rb") as f:
+            for raw_line in f:
+                if raw_line.strip():
+                    old_lines += 1
+
+        new_offsets: dict[str, int] = {}
+        tmp_path = path.with_suffix(".jsonl.tmp")
+        with tmp_path.open("wb") as out:
+            for run_id, pos in offsets.items():
+                line = self._read_line_at(path, pos)
+                data = line.encode("utf-8") + b"\n"
+                new_pos = out.tell()
+                out.write(data)
+                new_offsets[run_id] = new_pos
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp_path, path)
+        offsets.clear()
+        offsets.update(new_offsets)
+        return max(0, old_lines - len(new_offsets))
+
+    async def compact(self) -> int:
+        """Rewrite JSONL files to remove superseded records and tombstones.
+
+        Returns the number of obsolete lines reclaimed.
+        """
+        async with self._lock:
+            def _do_compact() -> int:
+                agent_offsets, hitl_offsets = self._ensure_indexes_sync()
+                reclaimed = self._compact_file_sync(self._agent_file, agent_offsets)
+                reclaimed += self._compact_file_sync(self._hitl_file, hitl_offsets)
+                return reclaimed
+
+            return await asyncio.to_thread(_do_compact)
+
     async def list_abandoned_runs(
         self,
         *,
@@ -1710,7 +1792,8 @@ class SQLiteCheckpointStore:
         self,
         table: str,
         *,
-        status: CheckpointStatus | None,
+        status: CheckpointStatus | None = None,
+        statuses: Collection[CheckpointStatus] | None = None,
         limit: int | None,
         offset: int,
     ) -> list[tuple[str, str]]:
@@ -1721,6 +1804,10 @@ class SQLiteCheckpointStore:
             if status is not None:
                 clauses.append("status = ?")
                 params.append(status)
+            if statuses is not None:
+                placeholders = ", ".join("?" for _ in statuses)
+                clauses.append(f"status IN ({placeholders})")
+                params.extend(statuses)
             where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
             sql = (
                 f"SELECT run_id, payload_json FROM {table} {where} "
@@ -1797,6 +1884,47 @@ class SQLiteCheckpointStore:
             summaries.append(_summarize_hitl(cp))
         return summaries
 
+    def _compact_file_sync(
+        self, path: Path, offsets: dict[str, int]
+    ) -> int:
+        if not path.exists():
+            return 0
+        old_lines = 0
+        with path.open("rb") as f:
+            for raw_line in f:
+                if raw_line.strip():
+                    old_lines += 1
+
+        new_offsets: dict[str, int] = {}
+        tmp_path = path.with_suffix(".jsonl.tmp")
+        with tmp_path.open("wb") as out:
+            for run_id, pos in offsets.items():
+                line = self._read_line_at(path, pos)
+                data = line.encode("utf-8") + b"\n"
+                new_pos = out.tell()
+                out.write(data)
+                new_offsets[run_id] = new_pos
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp_path, path)
+        offsets.clear()
+        offsets.update(new_offsets)
+        return max(0, old_lines - len(new_offsets))
+
+    async def compact(self) -> int:
+        """Rewrite JSONL files to remove superseded records and tombstones.
+
+        Returns the number of obsolete lines reclaimed.
+        """
+        async with self._lock:
+            def _do_compact() -> int:
+                agent_offsets, hitl_offsets = self._ensure_indexes_sync()
+                reclaimed = self._compact_file_sync(self._agent_file, agent_offsets)
+                reclaimed += self._compact_file_sync(self._hitl_file, hitl_offsets)
+                return reclaimed
+
+            return await asyncio.to_thread(_do_compact)
+
     async def list_abandoned_runs(
         self,
         *,
@@ -1812,7 +1940,7 @@ class SQLiteCheckpointStore:
             rows = await asyncio.to_thread(
                 self._list_rows_sync,
                 "agent_state_checkpoints",
-                status=None,
+                statuses=("running", "resuming"),
                 limit=None,
                 offset=0,
             )
@@ -2043,6 +2171,47 @@ class SQLiteCheckpointStore:
                 now=now_dt,
             )
 
+    def _compact_file_sync(
+        self, path: Path, offsets: dict[str, int]
+    ) -> int:
+        if not path.exists():
+            return 0
+        old_lines = 0
+        with path.open("rb") as f:
+            for raw_line in f:
+                if raw_line.strip():
+                    old_lines += 1
+
+        new_offsets: dict[str, int] = {}
+        tmp_path = path.with_suffix(".jsonl.tmp")
+        with tmp_path.open("wb") as out:
+            for run_id, pos in offsets.items():
+                line = self._read_line_at(path, pos)
+                data = line.encode("utf-8") + b"\n"
+                new_pos = out.tell()
+                out.write(data)
+                new_offsets[run_id] = new_pos
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp_path, path)
+        offsets.clear()
+        offsets.update(new_offsets)
+        return max(0, old_lines - len(new_offsets))
+
+    async def compact(self) -> int:
+        """Rewrite JSONL files to remove superseded records and tombstones.
+
+        Returns the number of obsolete lines reclaimed.
+        """
+        async with self._lock:
+            def _do_compact() -> int:
+                agent_offsets, hitl_offsets = self._ensure_indexes_sync()
+                reclaimed = self._compact_file_sync(self._agent_file, agent_offsets)
+                reclaimed += self._compact_file_sync(self._hitl_file, hitl_offsets)
+                return reclaimed
+
+            return await asyncio.to_thread(_do_compact)
+
     async def list_abandoned_runs(
         self,
         *,
@@ -2058,7 +2227,7 @@ class SQLiteCheckpointStore:
             rows = await asyncio.to_thread(
                 self._list_rows_sync,
                 "agent_state_checkpoints",
-                status=None,
+                statuses=("running", "resuming"),
                 limit=None,
                 offset=0,
             )

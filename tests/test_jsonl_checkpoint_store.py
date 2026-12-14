@@ -314,3 +314,34 @@ async def test_jsonl_agent_resume_and_hitl_across_restart(tmp_path: Path) -> Non
         [ApprovalResponse(tool_call_id="c1", decision="approve")],
     )
     assert resumed.response.message.content == "shipped"
+
+
+@pytest.mark.asyncio
+async def test_jsonl_compact_reclaims_obsolete_and_preserves_live(tmp_path: Path) -> None:
+    d = tmp_path / "compact"
+    store = JSONLCheckpointStore(d)
+    for seq in range(1, 5):
+        await store.save_state(
+            AgentState(run_id="r1", sequence=seq, status="running", iteration=seq)
+        )
+    await store.save_state(AgentState(run_id="r2", sequence=1, status="completed"))
+    await store.delete_run("r2")
+
+    agent_file = d / "agent_states.jsonl"
+    assert len(agent_file.read_text().splitlines()) == 6  # 4 for r1 + 1 for r2 + 1 tombstone
+
+    reclaimed = await store.compact()
+    assert reclaimed == 5
+    lines = agent_file.read_text().splitlines()
+    assert len(lines) == 1
+
+    # Verify offsets and persistence after compaction and re-open
+    s1 = await store.load_state("r1")
+    assert s1 is not None and s1.sequence == 4
+    assert await store.load_state("r2") is None
+
+    store2 = JSONLCheckpointStore(d)
+    s1_reopened = await store2.load_state("r1")
+    assert s1_reopened is not None and s1_reopened.sequence == 4
+    await store2.save_state(AgentState(run_id="r1", sequence=5, status="completed"))
+    assert (await store2.load_state("r1")).sequence == 5  # type: ignore[union-attr]

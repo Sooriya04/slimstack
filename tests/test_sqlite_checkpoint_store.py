@@ -346,3 +346,33 @@ async def test_sqlite_agent_resume_hitl_and_event_loop_responsiveness(tmp_path: 
             [ApprovalResponse(tool_call_id="c1", decision="approve")],
         )
         assert resumed.response.message.content == "shipped"
+
+
+@pytest.mark.asyncio
+async def test_sqlite_list_abandoned_filters_in_sql_without_touching_terminal_json(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "sql_filter.db"
+    async with SQLiteCheckpointStore(db_path) as store:
+        await store.save_state(
+            AgentState(
+                run_id="stale-active",
+                sequence=1,
+                status="running",
+                updated_at="2020-01-01T00:00:00+00:00",
+            )
+        )
+        await store.save_state(AgentState(run_id="done", sequence=1, status="completed"))
+
+    # Corrupt the completed row's payload_json: SQL filtering must skip it completely!
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "UPDATE agent_state_checkpoints SET payload_json = ? WHERE run_id = ?;",
+        ("{corrupted", "done"),
+    )
+    conn.commit()
+    conn.close()
+
+    async with SQLiteCheckpointStore(db_path) as store2:
+        abandoned = await store2.list_abandoned_runs(stale_after_seconds=60)
+        assert [a.run_id for a in abandoned] == ["stale-active"]
