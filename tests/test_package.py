@@ -4,7 +4,7 @@ import slimstack
 
 
 def test_version_and_exports() -> None:
-    assert slimstack.__version__ == "0.0.1"
+    assert slimstack.__version__ == "0.1.0"
     assert "Model" in slimstack.__all__
     assert "ModelError" in slimstack.__all__
     assert "Tool" in slimstack.__all__

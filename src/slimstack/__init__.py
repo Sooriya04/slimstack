@@ -1,6 +1,6 @@
 """
 slimstack: The unbloated AI stack.
-Minimal, zero-dependency inference and agent primitives.
+Minimal, async-first inference and agent primitives.
 """
 
 from slimstack.agents import (
@@ -114,7 +114,7 @@ from slimstack.vectorstores import (
     VectorStoreError,
 )
 
-__version__ = "0.0.1"
+__version__ = "0.1.0"
 __author__ = "Sooriya"
 
 __all__ = [

@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "slimstack"
-version = "0.0.1"
-description = "The unbloated AI stack: minimal, zero-dependency inference and agent primitives."
+version = "0.1.0"
+description = "The unbloated AI stack: minimal, async-first LLM inference, agent orchestration, structured output, RAG, and checkpointing."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
@@ -54,4 +54,11 @@ dev = ["pytest>=8.0", "pytest-asyncio>=0.23.0"]
 
 [tool.pytest.ini_options]
 asyncio_default_fixture_loop_scope = "function"
+
+[tool.hatch.build.targets.sdist]
+exclude = [
+    "uv.lock",
+    "AGENTS.md",
+    ".github/",
+]
 

@@ -12,4 +12,4 @@
 - [Agent Execution Loop (`slimstack.agents`)](agents.md) — Autonomous sync/streaming agent loop with HITL approval, resumption, budgets, and memory integration.
 - [Checkpoints & Recovery (`slimstack.checkpoints`)](checkpoints.md) — `AgentState`, `InterruptedRunState`, `InMemoryCheckpointStore`, `JSONLCheckpointStore`, `SQLiteCheckpointStore`, resume, and retention lifecycle.
 - [Document Loaders (`slimstack.loaders`)](loaders.md) — Minimal text and document loaders producing `Document` objects.
-- [Document Chunkers (`slimstack.chunkers`)](chunkers.md) — `RecursiveTextChunker` and `MarkdownChunker` with exact source character offsets.
+- [Document Chunkers (`slimstack.chunkers`)](../../src/slimstack/chunkers/README.md) — `RecursiveTextChunker` and `MarkdownChunker` with exact source character offsets.
