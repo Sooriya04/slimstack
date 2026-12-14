@@ -62,6 +62,7 @@ from slimstack.hitl import (
     validate_pending_decisions,
 )
 from slimstack.models import Model, ModelTimeoutError
+from slimstack.multi_agent import agent_as_tool
 from slimstack.parsers.base import OutputParser, OutputParserError
 from slimstack.parsers.config import OutputConfig, resolve_output_config
 from slimstack.tokens import ContextBudgetExceededError, TokenCounter
@@ -701,6 +702,21 @@ class Agent:
             ) from None
         finally:
             _callback_handlers.reset(token)
+
+    def as_tool(
+        self,
+        name: str,
+        description: str,
+        *,
+        requires_approval: bool = False,
+    ) -> Tool:
+        """Expose this Agent as a standard Tool for composition into another Agent."""
+        return agent_as_tool(
+            self,
+            name=name,
+            description=description,
+            requires_approval=requires_approval,
+        )
 
     def _extract_pending_execution(
         self,

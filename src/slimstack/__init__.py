@@ -70,6 +70,7 @@ from slimstack.memory import (
     Relation,
 )
 from slimstack.models import Model, ModelError, ModelTimeoutError, RetryPolicy
+from slimstack.multi_agent import RunnableAgent
 from slimstack.parsers import (
     BooleanParser,
     CsvParser,
@@ -185,6 +186,7 @@ __all__ = [
     "RetentionPolicy",
     "Retrieval",
     "RunRecoveryInfo",
+    "RunnableAgent",
     "SQLiteCheckpointStore",
     "RetrievedChunk",
     "RetryPolicy",

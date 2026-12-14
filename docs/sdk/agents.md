@@ -71,6 +71,31 @@ The core autonomous agent coordinator.
   Resumes an interrupted, failed, or cancelled `AgentState` run from `checkpoint_store` (pass `recover_abandoned=True` only for stale `"resuming"` runs).
 - **`await agent.load_checkpoint(run_id) -> AgentState | None`** / **`inspect_run_recovery(run_id, *, stale_after_seconds=300.0, now=None) -> RunRecoveryInfo | None`**
   Read-only checkpoint inspection without executing tools. See [Checkpoints & Recovery](checkpoints.md).
+- **`agent.as_tool(name, description, *, requires_approval=False) -> Tool`**
+  Exposes this `Agent` (or any `RunnableAgent`) as a standard `Tool` taking `task: str`, preserving the child's configuration and returning its `parsed_output` or text `content`.
+
+### Agent Composition Syntax
+
+```python
+from slimstack import Agent, Model, RunnableAgent
+
+researcher = Agent(
+    model=Model(model_name="gpt-4o-mini", api_key="..."),
+    system_prompt="Research facts concisely.",
+)
+assert isinstance(researcher, RunnableAgent)
+
+research_tool = researcher.as_tool(
+    name="research",
+    description="Research a given topic.",
+)
+
+coordinator = Agent(
+    model=Model(model_name="gpt-4o", api_key="..."),
+    tools=[research_tool],
+)
+result = await coordinator.run("Summarize SlimStack's checkpointing.")
+```
 
 ### Human-in-the-Loop (HITL) Syntax
 
