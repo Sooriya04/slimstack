@@ -105,6 +105,28 @@ coordinator = Agent(
 result = await coordinator.run("Summarize SlimStack's checkpointing.")
 ```
 
+### Multi-Agent Coordination (`run_parallel_agents` & `run_sequential_agents`)
+
+- **`await run_parallel_agents(tasks, *, max_concurrency=None) -> list[DelegationResult]`**
+  Runs `(agent, input)` pairs concurrently using a bounded worker pool when `max_concurrency` is set, preserving input order. Fails fast on the first error (cancelling and awaiting remaining workers before raising `DelegationError`) and propagates `asyncio.CancelledError`.
+- **`await run_sequential_agents(tasks) -> list[DelegationResult]`**
+  Runs `(agent, input)`, `(agent, formatter_fn)`, or `agent` steps in order, automatically passing the previous `DelegationResult`'s `parsed_output` (JSON-serialized) or `content` to the next agent. Stops on the first failure.
+- **Dependency-based workflows:** A formal DAG engine is intentionally deferred; compose `run_parallel_agents()` and `run_sequential_agents()` directly in Python for fan-out/fan-in pipelines:
+
+```python
+from slimstack import run_parallel_agents, run_sequential_agents
+
+# Fan-out parallel research, then sequential analysis -> report
+r_a, r_b = await run_parallel_agents(
+    [(research_a, "SQLite"), (research_b, "JSONL")],
+    max_concurrency=2,
+)
+pipeline = await run_sequential_agents([
+    (analyst, f"{r_a.content}\n\n{r_b.content}"),
+    reporter,
+])
+```
+
 ### Human-in-the-Loop (HITL) Syntax
 
 ```python

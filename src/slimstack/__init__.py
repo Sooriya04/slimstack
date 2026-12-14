@@ -70,7 +70,13 @@ from slimstack.memory import (
     Relation,
 )
 from slimstack.models import Model, ModelError, ModelTimeoutError, RetryPolicy
-from slimstack.multi_agent import DelegationError, DelegationResult, RunnableAgent
+from slimstack.multi_agent import (
+    DelegationError,
+    DelegationResult,
+    RunnableAgent,
+    run_parallel_agents,
+    run_sequential_agents,
+)
 from slimstack.parsers import (
     BooleanParser,
     CsvParser,
@@ -214,6 +220,8 @@ __all__ = [
     "estimate_tool_schemas_tokens",
     "reduce_context",
     "run_agent",
+    "run_parallel_agents",
+    "run_sequential_agents",
     "tool",
     "__version__",
 ]
