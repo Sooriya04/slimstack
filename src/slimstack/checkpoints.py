@@ -668,6 +668,28 @@ def _filter_and_paginate_abandoned(
     return abandoned
 
 
+def _deserialize_agent_state(run_id: str, raw: str) -> AgentState:
+    try:
+        return AgentState.model_validate_json(raw)
+    except CheckpointError:
+        raise
+    except Exception as exc:
+        raise CheckpointError(
+            f"Failed to deserialize AgentState for run_id={run_id!r}: {exc}"
+        ) from exc
+
+
+def _deserialize_hitl_checkpoint(run_id: str, raw: str) -> InterruptedRunState:
+    try:
+        return InterruptedRunState.model_validate_json(raw)
+    except CheckpointError:
+        raise
+    except Exception as exc:
+        raise CheckpointError(
+            f"Failed to deserialize checkpoint for run_id={run_id!r}: {exc}"
+        ) from exc
+
+
 @runtime_checkable
 class CheckpointStore(Protocol):
     """Persistence protocol for saving, loading, and deleting run checkpoints."""
@@ -894,12 +916,12 @@ class InMemoryCheckpointStore:
             state_entries = [
                 (rid, s.status, s.updated_at)
                 for rid, raw in self._states.items()
-                for s in (AgentState.model_validate_json(raw),)
+                for s in (_deserialize_agent_state(rid, raw),)
             ]
             hitl_entries = [
                 (rid, c.status, c.updated_at)
                 for rid, raw in self._data.items()
-                for c in (InterruptedRunState.model_validate_json(raw),)
+                for c in (_deserialize_hitl_checkpoint(rid, raw),)
             ]
             del_states, ret_states, prot_states = _select_retention_deletions(
                 state_entries,
@@ -939,7 +961,8 @@ class InMemoryCheckpointStore:
         _validate_pagination(limit, offset)
         async with self._lock:
             states = [
-                AgentState.model_validate_json(raw) for raw in self._states.values()
+                _deserialize_agent_state(rid, raw)
+                for rid, raw in self._states.items()
             ]
         return _filter_and_paginate_abandoned(
             states,
@@ -1268,14 +1291,12 @@ class JSONLCheckpointStore:
         agent_offsets, hitl_offsets = self._ensure_indexes_sync()
         state_entries: list[tuple[str, CheckpointStatus, str]] = []
         for run_id, pos in agent_offsets.items():
-            s = AgentState.model_validate_json(self._read_line_at(self._agent_file, pos))
+            s = _deserialize_agent_state(run_id, self._read_line_at(self._agent_file, pos))
             state_entries.append((run_id, s.status, s.updated_at))
 
         hitl_entries: list[tuple[str, CheckpointStatus, str]] = []
         for run_id, pos in hitl_offsets.items():
-            c = InterruptedRunState.model_validate_json(
-                self._read_line_at(self._hitl_file, pos)
-            )
+            c = _deserialize_hitl_checkpoint(run_id, self._read_line_at(self._hitl_file, pos))
             hitl_entries.append((run_id, c.status, c.updated_at))
 
         del_states, ret_states, prot_states = _select_retention_deletions(
@@ -1374,7 +1395,7 @@ class JSONLCheckpointStore:
         states: list[AgentState] = []
         for run_id, pos in agent_offsets.items():
             raw = self._read_line_at(self._agent_file, pos)
-            state = AgentState.model_validate_json(raw)
+            state = _deserialize_agent_state(run_id, raw)
             if state.status in ("running", "resuming"):
                 states.append(state)
         return states
@@ -1796,8 +1817,8 @@ class SQLiteCheckpointStore:
                 offset=0,
             )
         states = [
-            AgentState.model_validate_json(raw)
-            for _, raw in rows
+            _deserialize_agent_state(run_id, raw)
+            for run_id, raw in rows
         ]
         return _filter_and_paginate_abandoned(
             states,
@@ -2042,8 +2063,8 @@ class SQLiteCheckpointStore:
                 offset=0,
             )
         states = [
-            AgentState.model_validate_json(raw)
-            for _, raw in rows
+            _deserialize_agent_state(run_id, raw)
+            for run_id, raw in rows
         ]
         return _filter_and_paginate_abandoned(
             states,

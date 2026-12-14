@@ -270,15 +270,18 @@ async def _invoke_delegated(
             "Circular delegation detected.",
         )
 
-    budget = (
-        parent_ctx.budget
-        if parent_ctx is not None and parent_ctx.budget is not None
-        else (
-            _DelegationBudget(max_tasks=eff_policy.max_delegated_tasks)
-            if eff_policy is not None
-            else None
-        )
-    )
+    if (
+        parent_ctx is not None
+        and parent_ctx.budget is not None
+        and parent_ctx.budget.max_tasks is not None
+    ):
+        budget: _DelegationBudget | None = parent_ctx.budget
+    elif eff_policy is not None and eff_policy.max_delegated_tasks is not None:
+        budget = _DelegationBudget(max_tasks=eff_policy.max_delegated_tasks)
+    elif parent_ctx is not None:
+        budget = parent_ctx.budget
+    else:
+        budget = None
     if budget is not None:
         budget.reserve(agent_name)
 
@@ -367,9 +370,28 @@ def agent_as_tool(
 def _ensure_tree_context(
     policy: DelegationPolicy | None,
 ) -> tuple[_DelegationContext | None, Any]:
-    """Seed a shared _DelegationContext for top-level parallel/sequential calls."""
+    """Seed a shared _DelegationContext for top-level or unbudgeted nested calls."""
     parent_ctx = _delegation_context.get()
     if parent_ctx is not None:
+        if (
+            policy is not None
+            and policy.max_delegated_tasks is not None
+            and (parent_ctx.budget is None or parent_ctx.budget.max_tasks is None)
+        ):
+            loop = asyncio.get_running_loop()
+            eff_policy = _merge_policies(parent_ctx.policy, policy)
+            policy_deadline = (
+                loop.time() + policy.run_timeout if policy.run_timeout is not None else None
+            )
+            ctx = _DelegationContext(
+                depth=parent_ctx.depth,
+                ancestry=parent_ctx.ancestry,
+                policy=eff_policy,
+                budget=_DelegationBudget(max_tasks=policy.max_delegated_tasks),
+                deadline=_merge_deadlines(parent_ctx.deadline, policy_deadline),
+                parent_run_id=parent_ctx.parent_run_id,
+            )
+            return ctx, _delegation_context.set(ctx)
         return None, None
     if policy is None:
         return None, None

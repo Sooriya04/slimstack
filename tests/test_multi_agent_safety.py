@@ -233,6 +233,21 @@ async def test_parallel_task_budget_and_failed_accounting_and_isolation() -> Non
     assert len(res) == 2
     assert _get_delegation_context() is None
 
+    # Nested policy with max_delegated_tasks takes effect even if root only set max_depth
+    class NestedBudgetCaller:
+        async def run(self, inp: Any, **kwargs: Any) -> Any:
+            return await run_parallel_agents(
+                [(FastRunner(), "x"), (FastRunner(), "y")],
+                policy=DelegationPolicy(max_delegated_tasks=1),
+            )
+
+    with pytest.raises(DelegationError, match="Maximum delegated tasks \\(1\\) exceeded"):
+        await run_sequential_agents(
+            [(NestedBudgetCaller(), "go")],
+            policy=DelegationPolicy(max_depth=3),
+        )
+    assert _get_delegation_context() is None
+
 
 @pytest.mark.asyncio
 async def test_deadline_propagation_timeout_and_nested_cancellation() -> None:

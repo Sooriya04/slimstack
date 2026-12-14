@@ -210,3 +210,13 @@ async def test_retention_concurrent_updates_safe(store: Any) -> None:
 
     with pytest.raises(CheckpointError, match="Cannot cleanup active or approval-pending"):
         await store.cleanup(statuses=("running",))
+
+
+@pytest.mark.asyncio
+async def test_corrupted_state_raises_checkpoint_error_in_cleanup_and_abandoned() -> None:
+    store = InMemoryCheckpointStore()
+    store._states["bad"] = "{not-valid-json"
+    with pytest.raises(CheckpointError, match="Failed to deserialize AgentState"):
+        await store.cleanup()
+    with pytest.raises(CheckpointError, match="Failed to deserialize AgentState"):
+        await store.list_abandoned_runs()
