@@ -107,10 +107,11 @@ result = await coordinator.run("Summarize SlimStack's checkpointing.")
 
 ### Multi-Agent Coordination (`run_parallel_agents` & `run_sequential_agents`)
 
-- **`await run_parallel_agents(tasks, *, max_concurrency=None) -> list[DelegationResult]`**
-  Runs `(agent, input)` pairs concurrently using a bounded worker pool when `max_concurrency` is set, preserving input order. Fails fast on the first error (cancelling and awaiting remaining workers before raising `DelegationError`) and propagates `asyncio.CancelledError`.
-- **`await run_sequential_agents(tasks) -> list[DelegationResult]`**
-  Runs `(agent, input)`, `(agent, formatter_fn)`, or `agent` steps in order, automatically passing the previous `DelegationResult`'s `parsed_output` (JSON-serialized) or `content` to the next agent. Stops on the first failure.
+- **`await run_parallel_agents(tasks, *, max_concurrency=None, context=None) -> list[DelegationResult]`**
+  Runs `(agent, input)` or `(agent, input, task_context)` tuples concurrently using a bounded worker pool when `max_concurrency` is set, preserving input order. Fails fast on the first error (cancelling and awaiting remaining workers before raising `DelegationError`) and propagates `asyncio.CancelledError`.
+- **`await run_sequential_agents(tasks, *, context=None) -> list[DelegationResult]`**
+  Runs `(agent, input)`, `(agent, formatter_fn)`, or `agent` steps in order, automatically passing the previous `DelegationResult`'s `parsed_output` (JSON-serialized) or `content` to the next agent. Optional `context` (`str`, `Mapping`, or `Sequence[Message]`) is prepended without mutating caller data.
+- **Isolated vs. Shared Memory:** Child agents have isolated memory by default (`memory=None` or separate `Memory` instances). When a `Memory` instance is explicitly shared across concurrent agents, `load_memory_messages()` and `persist_memory_turn()` serialize access per memory instance via a `WeakKeyDictionary` lock so concurrent writes and rollbacks cannot interleave or corrupt state.
 - **Dependency-based workflows:** A formal DAG engine is intentionally deferred; compose `run_parallel_agents()` and `run_sequential_agents()` directly in Python for fan-out/fan-in pipelines:
 
 ```python

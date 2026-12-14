@@ -4,17 +4,55 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from slimstack.tools.decorators import Tool, tool
+from slimstack.types.messages import Message
 
 if TYPE_CHECKING:
-    from slimstack.agents import AgentResult, TerminationReason
+    from slimstack.agents import AgentResult
     from slimstack.events import CallbackLike
-    from slimstack.types.messages import Message
+
+ContextInput = Sequence[Message] | Mapping[str, Any] | str
+
+
+def _normalize_context(context: ContextInput | None) -> tuple[Message, ...]:
+    """Convert explicit context into an immutable tuple of Messages without mutating caller data."""
+    if context is None:
+        return ()
+    if isinstance(context, str):
+        return (Message(role="system", content=context),) if context else ()
+    if isinstance(context, Mapping):
+        if not context:
+            return ()
+        serialized = json.dumps(dict(context), sort_keys=True, default=str)
+        return (Message(role="system", content=f"Shared context:\n{serialized}"),)
+    if isinstance(context, Sequence):
+        msgs: list[Message] = []
+        for item in context:
+            if not isinstance(item, Message):
+                raise TypeError(
+                    f"Sequence context items must be Message instances, got {type(item).__name__}."
+                )
+            msgs.append(item)
+        return tuple(msgs)
+    raise TypeError(
+        f"context must be str, Mapping, Sequence[Message], or None; got {type(context).__name__}."
+    )
+
+
+def _merge_input_with_context(
+    task_input: str | Sequence[Message],
+    context_msgs: tuple[Message, ...],
+) -> str | list[Message]:
+    if not context_msgs:
+        return list(task_input) if not isinstance(task_input, str) else task_input
+    if isinstance(task_input, str):
+        return [*context_msgs, Message(role="user", content=task_input)]
+    return [*context_msgs, *task_input]
 
 
 @runtime_checkable
@@ -68,6 +106,7 @@ def agent_as_tool(
     *,
     requires_approval: bool = False,
     return_result: bool = False,
+    context: ContextInput | None = None,
 ) -> Tool:
     """Wrap a RunnableAgent as a standard SlimStack Tool."""
     if not isinstance(agent, RunnableAgent):
@@ -78,11 +117,12 @@ def agent_as_tool(
         raise ValueError("Tool name must be a non-empty string.")
     if not isinstance(description, str) or not description.strip():
         raise ValueError("Tool description must be a non-empty string.")
+    ctx_msgs = _normalize_context(context)
 
     @tool(name=name, description=description, requires_approval=requires_approval)
     async def _invoke_agent(task: str) -> Any:
         try:
-            result = await agent.run(task)
+            result = await agent.run(_merge_input_with_context(task, ctx_msgs))
         except (asyncio.CancelledError, GeneratorExit):
             raise
         except DelegationError:
@@ -157,11 +197,15 @@ async def _invoke_delegated(
 
 
 async def run_parallel_agents(
-    tasks: Sequence[tuple[RunnableAgent, str | Sequence[Message]]],
+    tasks: Sequence[
+        tuple[RunnableAgent, str | Sequence[Message]]
+        | tuple[RunnableAgent, str | Sequence[Message], ContextInput | None]
+    ],
     *,
     max_concurrency: int | None = None,
+    context: ContextInput | None = None,
 ) -> list[DelegationResult]:
-    """Execute (agent, input) pairs concurrently, preserving input order.
+    """Execute (agent, input[, context]) tasks concurrently, preserving input order.
 
     Uses a bounded worker pool when ``max_concurrency`` is set to avoid unbounded
     task creation. Fails fast on the first error, cancelling and awaiting any
@@ -173,21 +217,30 @@ async def run_parallel_agents(
         or max_concurrency < 1
     ):
         raise ValueError("max_concurrency must be at least 1 or None.")
+    shared_ctx = _normalize_context(context)
     if not tasks:
         return []
 
     validated: list[tuple[int, RunnableAgent, str | Sequence[Message]]] = []
     for idx, item in enumerate(tasks):
-        if not isinstance(item, tuple) or len(item) != 2:
+        if not isinstance(item, tuple) or len(item) not in (2, 3):
             raise TypeError(
-                f"Task at index {idx} must be a (RunnableAgent, input) tuple."
+                f"Task at index {idx} must be a (RunnableAgent, input[, context]) tuple."
             )
-        agent, task_input = item
+        if len(item) == 2:
+            agent, task_input = item
+            item_ctx: tuple[Message, ...] = ()
+        else:
+            agent, task_input, raw_ctx = item
+            item_ctx = _normalize_context(raw_ctx)
         if not isinstance(agent, RunnableAgent):
             raise TypeError(
                 f"Task at index {idx} expected RunnableAgent, got {type(agent).__name__}."
             )
-        validated.append((idx, agent, task_input))
+        combined_ctx = (*shared_ctx, *item_ctx)
+        validated.append(
+            (idx, agent, _merge_input_with_context(task_input, combined_ctx))
+        )
 
     results: list[DelegationResult | None] = [None] * len(validated)
     worker_count = (
@@ -224,13 +277,17 @@ async def run_sequential_agents(
             str | Sequence[Message] | Callable[[DelegationResult | None], str | Sequence[Message]] | None,
         ]
     ],
+    *,
+    context: ContextInput | None = None,
 ) -> list[DelegationResult]:
     """Execute agents sequentially, handing off each result to the next agent.
 
     Each entry may be ``(agent, input)``, ``(agent, formatter_fn)``, or ``agent``
     (for steps after the first, automatically receiving the previous step's
-    structured ``parsed_output`` or text ``content``). Stops on the first failure.
+    structured ``parsed_output`` or text ``content``). Optional ``context`` is
+    prepended to each step without mutating caller-owned data. Stops on failure.
     """
+    shared_ctx = _normalize_context(context)
     if not tasks:
         return []
 
@@ -263,7 +320,11 @@ async def run_sequential_agents(
                 "First sequential task must provide an explicit input."
             )
 
-        res = await _invoke_delegated(agent, f"agent_{idx}", task_input)
+        res = await _invoke_delegated(
+            agent,
+            f"agent_{idx}",
+            _merge_input_with_context(task_input, shared_ctx),
+        )
         results.append(res)
         prev = res
 

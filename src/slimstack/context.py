@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
+from weakref import WeakKeyDictionary
 
 from slimstack.tokens import (
     ContextBudgetExceededError,
@@ -192,31 +193,56 @@ class MemoryOperationError(RuntimeError):
         self.operation = operation
 
 
+_memory_locks: WeakKeyDictionary[Any, asyncio.Lock] = WeakKeyDictionary()
+
+
+def _get_memory_lock(memory: Any) -> asyncio.Lock | None:
+    """Return a per-instance asyncio.Lock for a Memory object without leaking references."""
+    if memory is None:
+        return None
+    try:
+        lock = _memory_locks.get(memory)
+        if lock is None:
+            lock = asyncio.Lock()
+            _memory_locks[memory] = lock
+        return lock
+    except TypeError:
+        return None
+
+
+async def _load_memory_messages_unlocked(memory: Any) -> list[Message]:
+    if hasattr(memory, "get_messages"):
+        return list(await memory.get_messages())
+    if hasattr(memory, "get"):
+        return list(await memory.get())
+    if hasattr(memory, "get_summary"):
+        summary = await memory.get_summary()
+        if summary:
+            return [
+                Message(
+                    role="system",
+                    content=f"Summary of earlier conversation:\n{summary}",
+                )
+            ]
+    return []
+
+
 async def load_memory_messages(memory: Any) -> list[Message]:
     """Retrieve stored context messages from a supported Memory instance."""
     if memory is None:
         return []
+    lock = _get_memory_lock(memory)
     try:
-        if hasattr(memory, "get_messages"):
-            return list(await memory.get_messages())
-        if hasattr(memory, "get"):
-            return list(await memory.get())
-        if hasattr(memory, "get_summary"):
-            summary = await memory.get_summary()
-            if summary:
-                return [
-                    Message(
-                        role="system",
-                        content=f"Summary of earlier conversation:\n{summary}",
-                    )
-                ]
+        if lock is not None:
+            async with lock:
+                return await _load_memory_messages_unlocked(memory)
+        return await _load_memory_messages_unlocked(memory)
     except asyncio.CancelledError:
         raise
     except Exception as exc:
         raise MemoryOperationError(
             f"Failed to load memory context: {exc}", operation="load"
         ) from exc
-    return []
 
 
 def merge_memory_history(
@@ -263,32 +289,43 @@ async def persist_memory_turn(memory: Any, turn_messages: Sequence[Message]) -> 
     """Persist completed non-system turn messages to Memory, rolling back built-in state on failure."""
     if memory is None or not turn_messages:
         return
-    stores_structured = hasattr(memory, "get_messages") or hasattr(memory, "get")
-    has_msgs = hasattr(memory, "_messages")
-    has_summary = hasattr(memory, "_summary")
-    prev_msgs = list(memory._messages) if has_msgs else None
-    prev_summary = memory._summary if has_summary else None
+    lock = _get_memory_lock(memory)
 
-    def _rollback() -> None:
-        if has_msgs and prev_msgs is not None:
-            if hasattr(memory._messages, "clear") and hasattr(memory._messages, "extend"):
-                memory._messages.clear()
-                memory._messages.extend(prev_msgs)
-        if has_summary:
-            memory._summary = prev_summary
+    async def _persist() -> None:
+        stores_structured = hasattr(memory, "get_messages") or hasattr(memory, "get")
+        has_msgs = hasattr(memory, "_messages")
+        has_summary = hasattr(memory, "_summary")
+        prev_msgs = list(memory._messages) if has_msgs else None
+        prev_summary = memory._summary if has_summary else None
 
-    try:
-        for msg in turn_messages:
-            if msg.role == "system":
-                continue
-            if not stores_structured and not (msg.role in ("user", "assistant") and msg.content):
-                continue
-            await memory.add(msg)
-    except asyncio.CancelledError:
-        _rollback()
-        raise
-    except Exception as exc:
-        _rollback()
-        raise MemoryOperationError(
-            f"Failed to persist memory turn: {exc}", operation="save"
-        ) from exc
+        def _rollback() -> None:
+            if has_msgs and prev_msgs is not None:
+                if hasattr(memory._messages, "clear") and hasattr(memory._messages, "extend"):
+                    memory._messages.clear()
+                    memory._messages.extend(prev_msgs)
+            if has_summary:
+                memory._summary = prev_summary
+
+        try:
+            for msg in turn_messages:
+                if msg.role == "system":
+                    continue
+                if not stores_structured and not (
+                    msg.role in ("user", "assistant") and msg.content
+                ):
+                    continue
+                await memory.add(msg)
+        except asyncio.CancelledError:
+            _rollback()
+            raise
+        except Exception as exc:
+            _rollback()
+            raise MemoryOperationError(
+                f"Failed to persist memory turn: {exc}", operation="save"
+            ) from exc
+
+    if lock is not None:
+        async with lock:
+            await _persist()
+    else:
+        await _persist()

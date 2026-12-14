@@ -710,6 +710,7 @@ class Agent:
         *,
         requires_approval: bool = False,
         return_result: bool = False,
+        context: Sequence[Message] | Mapping[str, Any] | str | None = None,
     ) -> Tool:
         """Expose this Agent as a standard Tool for composition into another Agent."""
         from slimstack.multi_agent import agent_as_tool
@@ -720,6 +721,7 @@ class Agent:
             description=description,
             requires_approval=requires_approval,
             return_result=return_result,
+            context=context,
         )
 
     def _extract_pending_execution(
