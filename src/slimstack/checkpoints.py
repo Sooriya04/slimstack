@@ -754,14 +754,7 @@ class InMemoryCheckpointStore:
         async with self._lock:
             raw = self._states.get(state.run_id)
             if raw is not None:
-                try:
-                    existing = AgentState.model_validate_json(raw)
-                except CheckpointError:
-                    raise
-                except Exception as exc:
-                    raise CheckpointError(
-                        f"Failed to deserialize AgentState for run_id={state.run_id!r}: {exc}"
-                    ) from exc
+                existing = _deserialize_agent_state(state.run_id, raw)
                 if state.sequence <= existing.sequence:
                     raise CheckpointError(
                         f"Stale checkpoint sequence {state.sequence} <= {existing.sequence} "
@@ -775,14 +768,7 @@ class InMemoryCheckpointStore:
             raw = self._states.get(run_id)
         if raw is None:
             return None
-        try:
-            return AgentState.model_validate_json(raw)
-        except CheckpointError:
-            raise
-        except Exception as exc:
-            raise CheckpointError(
-                f"Failed to deserialize AgentState for run_id={run_id!r}: {exc}"
-            ) from exc
+        return _deserialize_agent_state(run_id, raw)
 
     async def list_states(
         self,
@@ -797,14 +783,7 @@ class InMemoryCheckpointStore:
             raw_items = list(self._states.items())
         summaries: list[CheckpointSummary] = []
         for run_id, raw in raw_items:
-            try:
-                state = AgentState.model_validate_json(raw)
-            except CheckpointError:
-                raise
-            except Exception as exc:
-                raise CheckpointError(
-                    f"Failed to deserialize AgentState for run_id={run_id!r}: {exc}"
-                ) from exc
+            state = _deserialize_agent_state(run_id, raw)
             if status is None or state.status == status:
                 summaries.append(_summarize_agent_state(state))
         return _sort_and_paginate_summaries(summaries, limit=limit, offset=offset)
@@ -822,14 +801,7 @@ class InMemoryCheckpointStore:
             raw_items = list(self._data.items())
         summaries: list[CheckpointSummary] = []
         for run_id, raw in raw_items:
-            try:
-                cp = InterruptedRunState.model_validate_json(raw)
-            except CheckpointError:
-                raise
-            except Exception as exc:
-                raise CheckpointError(
-                    f"Failed to deserialize checkpoint for run_id={run_id!r}: {exc}"
-                ) from exc
+            cp = _deserialize_hitl_checkpoint(run_id, raw)
             if status is None or cp.status == status:
                 summaries.append(_summarize_hitl(cp))
         return _sort_and_paginate_summaries(summaries, limit=limit, offset=offset)
@@ -848,24 +820,10 @@ class InMemoryCheckpointStore:
             if raw_state is None and raw_hitl is None:
                 return False
             if raw_state is not None:
-                try:
-                    state = AgentState.model_validate_json(raw_state)
-                except CheckpointError:
-                    raise
-                except Exception as exc:
-                    raise CheckpointError(
-                        f"Failed to deserialize AgentState for run_id={run_id!r}: {exc}"
-                    ) from exc
+                state = _deserialize_agent_state(run_id, raw_state)
                 _ensure_deletable_status(run_id, state.status, force=force)
             if raw_hitl is not None:
-                try:
-                    cp = InterruptedRunState.model_validate_json(raw_hitl)
-                except CheckpointError:
-                    raise
-                except Exception as exc:
-                    raise CheckpointError(
-                        f"Failed to deserialize checkpoint for run_id={run_id!r}: {exc}"
-                    ) from exc
+                cp = _deserialize_hitl_checkpoint(run_id, raw_hitl)
                 _ensure_deletable_status(run_id, cp.status, force=force)
             removed_state = self._states.pop(run_id, None) is not None
             removed_hitl = self._data.pop(run_id, None) is not None if include_hitl else False
@@ -882,14 +840,7 @@ class InMemoryCheckpointStore:
             raw_hitl = self._data.get(run_id)
             if raw_hitl is None:
                 return False
-            try:
-                cp = InterruptedRunState.model_validate_json(raw_hitl)
-            except CheckpointError:
-                raise
-            except Exception as exc:
-                raise CheckpointError(
-                    f"Failed to deserialize checkpoint for run_id={run_id!r}: {exc}"
-                ) from exc
+            cp = _deserialize_hitl_checkpoint(run_id, raw_hitl)
             _ensure_deletable_status(run_id, cp.status, force=force)
             return self._data.pop(run_id, None) is not None
 
@@ -1108,14 +1059,7 @@ class JSONLCheckpointStore:
         if offset is None:
             return None
         raw = self._read_line_at(self._hitl_file, offset)
-        try:
-            return InterruptedRunState.model_validate_json(raw)
-        except CheckpointError:
-            raise
-        except Exception as exc:
-            raise CheckpointError(
-                f"Failed to deserialize checkpoint for run_id={run_id!r}: {exc}"
-            ) from exc
+        return _deserialize_hitl_checkpoint(run_id, raw)
 
     def _save_state_sync(self, state: AgentState) -> None:
         if state.checkpoint_version != CHECKPOINT_VERSION:
@@ -1127,14 +1071,7 @@ class JSONLCheckpointStore:
         existing_offset = agent_offsets.get(state.run_id)
         if existing_offset is not None:
             raw = self._read_line_at(self._agent_file, existing_offset)
-            try:
-                existing = AgentState.model_validate_json(raw)
-            except CheckpointError:
-                raise
-            except Exception as exc:
-                raise CheckpointError(
-                    f"Failed to deserialize AgentState for run_id={state.run_id!r}: {exc}"
-                ) from exc
+            existing = _deserialize_agent_state(state.run_id, raw)
             if state.sequence <= existing.sequence:
                 raise CheckpointError(
                     f"Stale checkpoint sequence {state.sequence} <= {existing.sequence} "
@@ -1150,14 +1087,7 @@ class JSONLCheckpointStore:
         if offset is None:
             return None
         raw = self._read_line_at(self._agent_file, offset)
-        try:
-            return AgentState.model_validate_json(raw)
-        except CheckpointError:
-            raise
-        except Exception as exc:
-            raise CheckpointError(
-                f"Failed to deserialize AgentState for run_id={run_id!r}: {exc}"
-            ) from exc
+        return _deserialize_agent_state(run_id, raw)
 
     def _delete_sync(self, run_id: str) -> bool:
         agent_offsets, hitl_offsets = self._ensure_indexes_sync()
@@ -1198,14 +1128,7 @@ class JSONLCheckpointStore:
         summaries: list[CheckpointSummary] = []
         for run_id, pos in agent_offsets.items():
             raw = self._read_line_at(self._agent_file, pos)
-            try:
-                state = AgentState.model_validate_json(raw)
-            except CheckpointError:
-                raise
-            except Exception as exc:
-                raise CheckpointError(
-                    f"Failed to deserialize AgentState for run_id={run_id!r}: {exc}"
-                ) from exc
+            state = _deserialize_agent_state(run_id, raw)
             if status is None or state.status == status:
                 summaries.append(_summarize_agent_state(state))
         return summaries
@@ -1217,14 +1140,7 @@ class JSONLCheckpointStore:
         summaries: list[CheckpointSummary] = []
         for run_id, pos in hitl_offsets.items():
             raw = self._read_line_at(self._hitl_file, pos)
-            try:
-                cp = InterruptedRunState.model_validate_json(raw)
-            except CheckpointError:
-                raise
-            except Exception as exc:
-                raise CheckpointError(
-                    f"Failed to deserialize checkpoint for run_id={run_id!r}: {exc}"
-                ) from exc
+            cp = _deserialize_hitl_checkpoint(run_id, raw)
             if status is None or cp.status == status:
                 summaries.append(_summarize_hitl(cp))
         return summaries
@@ -1269,25 +1185,11 @@ class JSONLCheckpointStore:
             return False
         if state_pos is not None:
             raw = self._read_line_at(self._agent_file, state_pos)
-            try:
-                state = AgentState.model_validate_json(raw)
-            except CheckpointError:
-                raise
-            except Exception as exc:
-                raise CheckpointError(
-                    f"Failed to deserialize AgentState for run_id={run_id!r}: {exc}"
-                ) from exc
+            state = _deserialize_agent_state(run_id, raw)
             _ensure_deletable_status(run_id, state.status, force=force)
         if hitl_pos is not None:
             raw = self._read_line_at(self._hitl_file, hitl_pos)
-            try:
-                cp = InterruptedRunState.model_validate_json(raw)
-            except CheckpointError:
-                raise
-            except Exception as exc:
-                raise CheckpointError(
-                    f"Failed to deserialize checkpoint for run_id={run_id!r}: {exc}"
-                ) from exc
+            cp = _deserialize_hitl_checkpoint(run_id, raw)
             _ensure_deletable_status(run_id, cp.status, force=force)
         tombstone = json.dumps({"run_id": run_id, "__deleted__": True})
         removed = False
@@ -1307,14 +1209,7 @@ class JSONLCheckpointStore:
         if hitl_pos is None:
             return False
         raw = self._read_line_at(self._hitl_file, hitl_pos)
-        try:
-            cp = InterruptedRunState.model_validate_json(raw)
-        except CheckpointError:
-            raise
-        except Exception as exc:
-            raise CheckpointError(
-                f"Failed to deserialize checkpoint for run_id={run_id!r}: {exc}"
-            ) from exc
+        cp = _deserialize_hitl_checkpoint(run_id, raw)
         _ensure_deletable_status(run_id, cp.status, force=force)
         tombstone = json.dumps({"run_id": run_id, "__deleted__": True})
         self._append_line(self._hitl_file, tombstone)
@@ -1634,14 +1529,7 @@ class SQLiteCheckpointStore:
                 ) from exc
         if row is None:
             return None
-        try:
-            return InterruptedRunState.model_validate_json(row[0])
-        except CheckpointError:
-            raise
-        except Exception as exc:
-            raise CheckpointError(
-                f"Failed to deserialize checkpoint for run_id={run_id!r}: {exc}"
-            ) from exc
+        return _deserialize_hitl_checkpoint(run_id, row[0])
 
     def _save_state_sync(self, state: AgentState) -> None:
         if state.checkpoint_version != CHECKPOINT_VERSION:
@@ -1661,14 +1549,7 @@ class SQLiteCheckpointStore:
                     (state.run_id,),
                 ).fetchone()
                 if row is not None:
-                    try:
-                        existing = AgentState.model_validate_json(row[2])
-                    except CheckpointError:
-                        raise
-                    except Exception as exc:
-                        raise CheckpointError(
-                            f"Failed to deserialize AgentState for run_id={state.run_id!r}: {exc}"
-                        ) from exc
+                    existing = _deserialize_agent_state(state.run_id, row[2])
                     if state.sequence <= existing.sequence:
                         raise CheckpointError(
                             f"Stale checkpoint sequence {state.sequence} <= {existing.sequence} "
@@ -1728,14 +1609,7 @@ class SQLiteCheckpointStore:
                 ) from exc
         if row is None:
             return None
-        try:
-            return AgentState.model_validate_json(row[0])
-        except CheckpointError:
-            raise
-        except Exception as exc:
-            raise CheckpointError(
-                f"Failed to deserialize AgentState for run_id={run_id!r}: {exc}"
-            ) from exc
+        return _deserialize_agent_state(run_id, row[0])
 
     def _delete_sync(self, run_id: str) -> bool:
         with self._db_lock:
@@ -1843,14 +1717,7 @@ class SQLiteCheckpointStore:
             )
         summaries: list[CheckpointSummary] = []
         for run_id, raw in rows:
-            try:
-                state = AgentState.model_validate_json(raw)
-            except CheckpointError:
-                raise
-            except Exception as exc:
-                raise CheckpointError(
-                    f"Failed to deserialize AgentState for run_id={run_id!r}: {exc}"
-                ) from exc
+            state = _deserialize_agent_state(run_id, raw)
             summaries.append(_summarize_agent_state(state))
         return summaries
 
@@ -1873,14 +1740,7 @@ class SQLiteCheckpointStore:
             )
         summaries: list[CheckpointSummary] = []
         for run_id, raw in rows:
-            try:
-                cp = InterruptedRunState.model_validate_json(raw)
-            except CheckpointError:
-                raise
-            except Exception as exc:
-                raise CheckpointError(
-                    f"Failed to deserialize checkpoint for run_id={run_id!r}: {exc}"
-                ) from exc
+            cp = _deserialize_hitl_checkpoint(run_id, raw)
             summaries.append(_summarize_hitl(cp))
         return summaries
 
