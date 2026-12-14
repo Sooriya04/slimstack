@@ -112,6 +112,11 @@ result = await coordinator.run("Summarize SlimStack's checkpointing.")
 - **`await run_sequential_agents(tasks, *, context=None) -> list[DelegationResult]`**
   Runs `(agent, input)`, `(agent, formatter_fn)`, or `agent` steps in order, automatically passing the previous `DelegationResult`'s `parsed_output` (JSON-serialized) or `content` to the next agent. Optional `context` (`str`, `Mapping`, or `Sequence[Message]`) is prepended without mutating caller data.
 - **Isolated vs. Shared Memory:** Child agents have isolated memory by default (`memory=None` or separate `Memory` instances). When a `Memory` instance is explicitly shared across concurrent agents, `load_memory_messages()` and `persist_memory_turn()` serialize access per memory instance via a `WeakKeyDictionary` lock so concurrent writes and rollbacks cannot interleave or corrupt state.
+- **Delegation Safety (`DelegationPolicy`):** Pass `delegation_policy=DelegationPolicy(max_depth=..., max_delegated_tasks=..., run_timeout=...)` to `Agent(...)` or `policy=...` to `as_tool()`, `run_parallel_agents()`, and `run_sequential_agents()`.
+  - **Depth:** Root execution is depth `0`; each nested delegation increments depth by `1`. Exceeding `max_depth` raises `DelegationError`.
+  - **Cycle Prevention:** Tracks active agent identities (`id(agent)`) in a `ContextVar` to reject `A -> A` and `A -> B -> A` cycles with `DelegationError`.
+  - **Task Budget:** All parallel and nested children in a run tree share one atomic `max_delegated_tasks` counter; failed or cancelled attempts still consume their reserved slot.
+  - **Timeout & Cancellation:** Parent deadlines propagate downward and are never extended by children. Timeouts raise `AgentTimeoutError` (distinct from `DelegationError`), and `asyncio.CancelledError` propagates across all nested/parallel tasks without leaving orphaned workers.
 - **Dependency-based workflows:** A formal DAG engine is intentionally deferred; compose `run_parallel_agents()` and `run_sequential_agents()` directly in Python for fan-out/fan-in pipelines:
 
 ```python

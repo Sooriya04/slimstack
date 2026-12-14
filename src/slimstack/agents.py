@@ -62,6 +62,16 @@ from slimstack.hitl import (
     validate_pending_decisions,
 )
 from slimstack.models import Model, ModelTimeoutError
+from slimstack.multi_agent import (
+    DelegationPolicy,
+    _DelegationBudget,
+    _DelegationContext,
+    _delegation_context,
+    _get_delegation_context,
+    _merge_deadlines,
+    _merge_policies,
+    agent_as_tool,
+)
 from slimstack.parsers.base import OutputParser, OutputParserError
 from slimstack.parsers.config import OutputConfig, resolve_output_config
 from slimstack.tokens import ContextBudgetExceededError, TokenCounter
@@ -179,6 +189,7 @@ class Agent:
         parser: OutputParser[Any] | None = None,
         approval_policy: ApprovalPolicy | None = None,
         checkpoint_store: CheckpointStore | None = None,
+        delegation_policy: DelegationPolicy | None = None,
     ) -> None:
         self.model = model
         if isinstance(tools, ToolRegistry):
@@ -255,8 +266,13 @@ class Agent:
             )
         ):
             raise TypeError("checkpoint_store must implement CheckpointStore or be None.")
+        if delegation_policy is not None and not isinstance(
+            delegation_policy, DelegationPolicy
+        ):
+            raise TypeError("delegation_policy must be a DelegationPolicy or None.")
         self.approval_policy = approval_policy
         self.checkpoint_store = checkpoint_store
+        self.delegation_policy = delegation_policy
         self._consumed_pauses: set[str] = set()
         self._consumed_pause_order: deque[str] = deque()
         self._resume_locks: dict[str, asyncio.Lock] = {}
@@ -515,6 +531,9 @@ class Agent:
             candidates.append(loop.time() + self.run_timeout)
         if self.deadline is not None:
             candidates.append(self.deadline)
+        ctx = _get_delegation_context()
+        if ctx is not None and ctx.deadline is not None:
+            candidates.append(ctx.deadline)
         return min(candidates) if candidates else None
 
     def _check_tool_execution_budget(
@@ -711,10 +730,9 @@ class Agent:
         requires_approval: bool = False,
         return_result: bool = False,
         context: Sequence[Message] | Mapping[str, Any] | str | None = None,
+        policy: DelegationPolicy | None = None,
     ) -> Tool:
         """Expose this Agent as a standard Tool for composition into another Agent."""
-        from slimstack.multi_agent import agent_as_tool
-
         return agent_as_tool(
             self,
             name=name,
@@ -722,6 +740,7 @@ class Agent:
             requires_approval=requires_approval,
             return_result=return_result,
             context=context,
+            policy=policy,
         )
 
     def _extract_pending_execution(
@@ -1020,6 +1039,49 @@ class Agent:
         )
         progress = [0]
         status: ExecutionStatus = "failed"
+        parent_ctx = _get_delegation_context()
+        loop = asyncio.get_running_loop()
+        own_deadline = self._resolve_run_deadline()
+        policy_deadline = (
+            loop.time() + self.delegation_policy.run_timeout
+            if self.delegation_policy is not None
+            and self.delegation_policy.run_timeout is not None
+            else None
+        )
+        if parent_ctx is None:
+            eff_policy = self.delegation_policy
+            eff_deadline = _merge_deadlines(own_deadline, policy_deadline)
+            eff_budget = (
+                _DelegationBudget(max_tasks=eff_policy.max_delegated_tasks)
+                if eff_policy is not None
+                else None
+            )
+            child_ctx = _DelegationContext(
+                depth=0,
+                ancestry=frozenset({id(self)}),
+                policy=eff_policy,
+                budget=eff_budget,
+                deadline=eff_deadline,
+                parent_run_id=run_id,
+            )
+        else:
+            eff_policy = _merge_policies(parent_ctx.policy, self.delegation_policy)
+            eff_deadline = _merge_deadlines(
+                parent_ctx.deadline,
+                _merge_deadlines(own_deadline, policy_deadline),
+            )
+            eff_budget = parent_ctx.budget
+            if eff_budget is None and eff_policy is not None:
+                eff_budget = _DelegationBudget(max_tasks=eff_policy.max_delegated_tasks)
+            child_ctx = _DelegationContext(
+                depth=parent_ctx.depth,
+                ancestry=parent_ctx.ancestry | {id(self)},
+                policy=eff_policy,
+                budget=eff_budget,
+                deadline=eff_deadline,
+                parent_run_id=run_id,
+            )
+        ctx_token = _delegation_context.set(child_ctx)
         try:
             history, fallback_base, turn_messages = await self._init_run_history(
                 input_or_messages
@@ -1100,6 +1162,7 @@ class Agent:
                 pass
             raise
         finally:
+            _delegation_context.reset(ctx_token)
             await _aemit_event(
                 AgentEndEvent(run_id=run_id, iterations=progress[0], status=status)
             )
@@ -2324,6 +2387,49 @@ class Agent:
 
         progress = [0]
         status: ExecutionStatus = "failed"
+        parent_ctx = _get_delegation_context()
+        loop = asyncio.get_running_loop()
+        own_deadline = self._resolve_run_deadline()
+        policy_deadline = (
+            loop.time() + self.delegation_policy.run_timeout
+            if self.delegation_policy is not None
+            and self.delegation_policy.run_timeout is not None
+            else None
+        )
+        if parent_ctx is None:
+            eff_policy = self.delegation_policy
+            eff_deadline = _merge_deadlines(own_deadline, policy_deadline)
+            eff_budget = (
+                _DelegationBudget(max_tasks=eff_policy.max_delegated_tasks)
+                if eff_policy is not None
+                else None
+            )
+            child_ctx = _DelegationContext(
+                depth=0,
+                ancestry=frozenset({id(self)}),
+                policy=eff_policy,
+                budget=eff_budget,
+                deadline=eff_deadline,
+                parent_run_id=run_id,
+            )
+        else:
+            eff_policy = _merge_policies(parent_ctx.policy, self.delegation_policy)
+            eff_deadline = _merge_deadlines(
+                parent_ctx.deadline,
+                _merge_deadlines(own_deadline, policy_deadline),
+            )
+            eff_budget = parent_ctx.budget
+            if eff_budget is None and eff_policy is not None:
+                eff_budget = _DelegationBudget(max_tasks=eff_policy.max_delegated_tasks)
+            child_ctx = _DelegationContext(
+                depth=parent_ctx.depth,
+                ancestry=parent_ctx.ancestry | {id(self)},
+                policy=eff_policy,
+                budget=eff_budget,
+                deadline=eff_deadline,
+                parent_run_id=run_id,
+            )
+        ctx_token = _delegation_context.set(child_ctx)
         try:
             await _aemit_event(
                 AgentStartEvent(
@@ -2424,6 +2530,7 @@ class Agent:
                     AgentEndEvent(run_id=run_id, iterations=progress[0], status=status)
                 )
             finally:
+                _delegation_context.reset(ctx_token)
                 _callback_handlers.reset(token)
 
     async def astream_resume(
