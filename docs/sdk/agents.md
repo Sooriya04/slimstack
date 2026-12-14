@@ -71,13 +71,13 @@ The core autonomous agent coordinator.
   Resumes an interrupted, failed, or cancelled `AgentState` run from `checkpoint_store` (pass `recover_abandoned=True` only for stale `"resuming"` runs).
 - **`await agent.load_checkpoint(run_id) -> AgentState | None`** / **`inspect_run_recovery(run_id, *, stale_after_seconds=300.0, now=None) -> RunRecoveryInfo | None`**
   Read-only checkpoint inspection without executing tools. See [Checkpoints & Recovery](checkpoints.md).
-- **`agent.as_tool(name, description, *, requires_approval=False) -> Tool`**
-  Exposes this `Agent` (or any `RunnableAgent`) as a standard `Tool` taking `task: str`, preserving the child's configuration and returning its `parsed_output` or text `content`.
+- **`agent.as_tool(name, description, *, requires_approval=False, return_result=False) -> Tool`**
+  Exposes this `Agent` (or any `RunnableAgent`) as a standard `Tool` taking `task: str`, preserving the child's configuration. When `return_result=False` (default), returns `parsed_output` or text `content`; when `return_result=True`, returns a frozen `DelegationResult` with `agent_name`, `run_id`, `content`, `parsed_output`, `iterations`, `tool_executions`, and `termination_reason`. Underlying child failures raise `DelegationError` (isolated by `ToolRegistry` into `ToolResult(success=False)`), while `asyncio.CancelledError` propagates directly.
 
 ### Agent Composition Syntax
 
 ```python
-from slimstack import Agent, Model, RunnableAgent
+from slimstack import Agent, DelegationResult, Model, RunnableAgent
 
 researcher = Agent(
     model=Model(model_name="gpt-4o-mini", api_key="..."),
@@ -85,9 +85,17 @@ researcher = Agent(
 )
 assert isinstance(researcher, RunnableAgent)
 
+# Simple text/structured output tool
 research_tool = researcher.as_tool(
     name="research",
     description="Research a given topic.",
+)
+
+# Metadata-rich DelegationResult tool
+detailed_tool = researcher.as_tool(
+    name="research_detailed",
+    description="Research a topic and return execution metadata.",
+    return_result=True,
 )
 
 coordinator = Agent(

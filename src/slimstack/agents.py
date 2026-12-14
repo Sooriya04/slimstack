@@ -62,7 +62,6 @@ from slimstack.hitl import (
     validate_pending_decisions,
 )
 from slimstack.models import Model, ModelTimeoutError
-from slimstack.multi_agent import agent_as_tool
 from slimstack.parsers.base import OutputParser, OutputParserError
 from slimstack.parsers.config import OutputConfig, resolve_output_config
 from slimstack.tokens import ContextBudgetExceededError, TokenCounter
@@ -136,6 +135,7 @@ class AgentResult(BaseModel):
     output_corrections: int = 0
     pending_approval: ApprovalRequest | None = None
     pending_state: PendingExecution | None = None
+    run_id: str | None = None
 
     @property
     def awaiting_approval(self) -> bool:
@@ -709,13 +709,17 @@ class Agent:
         description: str,
         *,
         requires_approval: bool = False,
+        return_result: bool = False,
     ) -> Tool:
         """Expose this Agent as a standard Tool for composition into another Agent."""
+        from slimstack.multi_agent import agent_as_tool
+
         return agent_as_tool(
             self,
             name=name,
             description=description,
             requires_approval=requires_approval,
+            return_result=return_result,
         )
 
     def _extract_pending_execution(
@@ -892,6 +896,7 @@ class Agent:
                     tool_executions=tool_executions,
                     parsed_output=parsed_output,
                     output_corrections=output_corrections,
+                    run_id=run_id,
                 )
 
             tool_calls = last_response.message.tool_calls
@@ -943,6 +948,7 @@ class Agent:
                     tool_executions=tool_executions,
                     pending_approval=pending_approval,
                     pending_state=pending_state,
+                    run_id=run_id,
                 )
 
             tool_msgs = await self._execute_tool_calls(
@@ -985,6 +991,7 @@ class Agent:
             max_iterations_reached=True,
             termination_reason="max_iterations",
             tool_executions=tool_executions,
+            run_id=run_id,
         )
 
     async def _run_loop(

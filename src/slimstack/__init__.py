@@ -70,7 +70,7 @@ from slimstack.memory import (
     Relation,
 )
 from slimstack.models import Model, ModelError, ModelTimeoutError, RetryPolicy
-from slimstack.multi_agent import RunnableAgent
+from slimstack.multi_agent import DelegationError, DelegationResult, RunnableAgent
 from slimstack.parsers import (
     BooleanParser,
     CsvParser,
@@ -139,6 +139,8 @@ __all__ = [
     "ConversationSummaryMemory",
     "ConversationTokenBufferMemory",
     "CsvParser",
+    "DelegationError",
+    "DelegationResult",
     "Document",
     "Embedder",
     "EmbeddingError",
