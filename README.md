@@ -15,6 +15,8 @@ Measured in clean Python 3.14.9 virtual environments with `uv`:
 | `slimstack` | `0.1.0` | **13** (`httpx`, `pydantic`, `uuid6` + 9 transitive) |
 | `langchain` | `1.7.1` | **39** (incl. `langgraph`, `langsmith`, `requests`, `httpx2`, `zstandard`, `ormsgpack`, `websockets`) |
 
+Top-level imports in `slimstack` are lazy (PEP 562 `__getattr__`): `import slimstack` takes **59.6 ms** median vs **49.2 ms** for bare `python -c pass` on Python 3.14.9 (5 runs, down from **605.2 ms** eager).
+
 ## Core Features
 
 - **OpenAI-Compatible Models & Streaming:** Sync, async, and SSE streaming (`Model`) with configurable `RetryPolicy` (exponential backoff, jitter, `Retry-After`) and timeouts.

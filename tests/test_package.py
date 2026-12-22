@@ -39,3 +39,14 @@ def test_loaders_package_exports() -> None:
     assert TextLoader is slimstack.TextLoader
     assert MarkdownLoader is slimstack.MarkdownLoader
     assert PDFLoader is slimstack.PDFLoader
+
+
+def test_lazy_exports_and_unknown_attr() -> None:
+    import pytest
+
+    exported_dir = set(dir(slimstack))
+    for name in slimstack.__all__:
+        assert name in exported_dir
+        assert hasattr(slimstack, name)
+    with pytest.raises(AttributeError):
+        _ = slimstack.does_not_exist_export  # type: ignore[attr-defined]
