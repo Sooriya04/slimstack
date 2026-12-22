@@ -8,6 +8,13 @@
 
 Most LLM frameworks bury simple workflows under deep class hierarchies, heavy transitive dependencies, and opaque abstractions. SlimStack gives you clean, composable primitives in readable Python with only `httpx`, `pydantic`, and `uuid6` in core—no `langchain*` packages, no vendor SDK lock-in, and no mandatory telemetry servers.
 
+Measured in clean Python 3.14.9 virtual environments with `uv`:
+
+| Package | Version | Total installed packages (incl. self) |
+| --- | --- | --- |
+| `slimstack` | `0.1.0` | **13** (`httpx`, `pydantic`, `uuid6` + 9 transitive) |
+| `langchain` | `1.7.1` | **39** (incl. `langgraph`, `langsmith`, `requests`, `httpx2`, `zstandard`, `ormsgpack`, `websockets`) |
+
 ## Core Features
 
 - **OpenAI-Compatible Models & Streaming:** Sync, async, and SSE streaming (`Model`) with configurable `RetryPolicy` (exponential backoff, jitter, `Retry-After`) and timeouts.
@@ -15,7 +22,7 @@ Most LLM frameworks bury simple workflows under deep class hierarchies, heavy tr
 - **Structured Output & Recovery:** `OutputConfig` and built-in parsers (`PydanticParser`, `JsonParser`, `MarkdownParser`, `XmlParser`, `CsvParser`, `ListParser`, primitives) with bounded output correction.
 - **Human-in-the-Loop (HITL):** Policy-driven tool approval (`ApprovalPolicy`), execution pausing, and resumption with `approve`, `reject`, `edit`, or `cancel` decisions.
 - **Checkpointing & Process-Restart Resume:** Versioned `AgentState` and HITL `InterruptedRunState` persistence across `InMemoryCheckpointStore`, `JSONLCheckpointStore`, and `SQLiteCheckpointStore`, with `resume_run()`, `astream_resume_run()`, retention policies, and abandoned-run inspection.
-- **Memory & RAG Primitives:** Buffer, window, summary, token-buffer, entity, knowledge-graph, and long-term memory alongside document loaders (`TextLoader`, `MarkdownLoader`, `PDFLoader`), chunkers, embeddings, and vector stores.
+- **Memory & RAG Primitives:** Buffer, window, summary, token-buffer, entity, knowledge-graph, and long-term memory alongside document loaders (`TextLoader`, `MarkdownLoader`, and `PDFLoader` via `slimstack[pdf]`), chunkers, embeddings, and vector stores (in-memory in core; Chroma, FAISS, and Qdrant as optional extras).
 - **Observability:** Typed lifecycle events (`AgentStartEvent`, `ModelEndEvent`, `ToolStartEvent`, etc.) via `CallbackHandler` and `contextvars` with zero network I/O in core.
 
 ## Installation
@@ -24,7 +31,20 @@ Most LLM frameworks bury simple workflows under deep class hierarchies, heavy tr
 pip install slimstack
 ```
 
-Requires Python `>=3.10`.
+Requires Python `>=3.10`. The core install only requires `httpx`, `pydantic`, and `uuid6` (covers `Model`, `Agent`, `Tool`, `TextLoader`, `MarkdownLoader`, chunkers, parsers, memory, `InMemoryVectorStore`, and `InMemory`/`JSONL`/`SQLite` checkpoint stores).
+
+### Optional Extras
+
+Install extras only when you need them:
+
+| Extra | Command | Package | Required for |
+| --- | --- | --- | --- |
+| `pdf` | `pip install "slimstack[pdf]"` | `pypdf>=7.2.0` | `PDFLoader` |
+| `chroma` | `pip install "slimstack[chroma]"` | `chromadb>=1.5.9` | `ChromaVectorStore` |
+| `faiss` | `pip install "slimstack[faiss]"` | `faiss-cpu>=1.8.0` | `FAISSVectorStore` |
+| `qdrant` | `pip install "slimstack[qdrant]"` | `qdrant-client>=1.9.0` | `QdrantVectorStore` |
+
+You can combine extras, e.g. `pip install "slimstack[pdf,chroma]"`.
 
 ## Quick Start
 
