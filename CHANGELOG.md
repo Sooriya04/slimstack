@@ -8,7 +8,7 @@ Initial feature-complete release of SlimStack's core single-agent, RAG, checkpoi
 
 ### Added
 - **Model & Streaming Engine (`Model`, `RetryPolicy`, `ModelResponse`, `StreamChunk`):**
-  - Async and sync OpenAI-compatible `/v1/chat/completions` client with SSE streaming, `ToolCallDelta` reconstruction, request timeouts (`ModelTimeoutError`), and configurable exponential-backoff retries with jitter and `Retry-After` support.
+  - Async OpenAI-compatible `/v1/chat/completions` client (`agenerate()`, `astream()`) with SSE streaming, `ToolCallDelta` reconstruction, request timeouts (`ModelTimeoutError`), and configurable exponential-backoff retries with jitter and `Retry-After` support.
 - **Tools & Parallel Execution (`@tool`, `Tool`, `ToolRegistry`, `ToolResult`):**
   - Automatic Pydantic schema reflection from Python type hints and docstrings, sync-to-thread offloading (`asyncio.to_thread()`), bounded parallel execution (`max_tool_concurrency`), and error isolation.
 - **Autonomous Agent & Reliability (`Agent`, `AgentResult`, `run_agent`):**
@@ -23,7 +23,7 @@ Initial feature-complete release of SlimStack's core single-agent, RAG, checkpoi
 - **Memory & RAG Primitives:**
   - Memory: `ConversationBufferMemory`, `ConversationBufferWindowMemory`, `ConversationSummaryMemory`, `ConversationSummaryBufferMemory`, `ConversationTokenBufferMemory`, `LongTermMemory`, `EntityMemory`, and `KnowledgeGraphMemory`, with per-memory concurrency locking.
   - Loaders & Chunkers: `TextLoader`, `MarkdownLoader`, `PDFLoader` (optional `pdf` extra), `RecursiveTextChunker`, and `MarkdownChunker`.
-  - Embeddings & Vector Stores: `OpenAIEmbeddings`, `InMemoryVectorStore`, `Retrieval`, and optional `ChromaVectorStore`, `FAISSVectorStore`, and `QdrantVectorStore` extras.
+  - Embeddings & Vector Stores: `OpenAIEmbeddings`, `InMemoryVectorStore` (with ID and metadata-filter `delete()`), `Retrieval`, and optional `ChromaVectorStore`, `FAISSVectorStore`, and `QdrantVectorStore` extras.
 - **Multi-Agent Composition & Safety (`RunnableAgent`, `DelegationPolicy`, `DelegationResult`, `DelegationError`):**
   - `Agent.as_tool()`, `run_parallel_agents()`, `run_sequential_agents()`, explicit `context` passing, depth/cycle/task-budget enforcement, and deadline propagation.
 - **Observability:**

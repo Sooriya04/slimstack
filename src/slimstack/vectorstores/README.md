@@ -16,7 +16,7 @@ from slimstack.vectorstores import ChromaVectorStore, FAISSVectorStore, QdrantVe
   - `dimensions -> int | None`
   - `async add(records: Sequence[VectorRecord]) -> list[str]` (upsert semantics)
   - `async get(ids: Sequence[str]) -> list[VectorRecord | None]` (order-preserving)
-  - `async delete(ids: Sequence[str]) -> int` (idempotent, returns deleted count)
+  - `async delete(ids: Sequence[str] | None = None, *, filter: Mapping[str, Any] | None = None) -> int` (idempotent deletion by ID and/or metadata filter, returns deleted count)
   - `async search(query_vector, *, k=5, filter=None) -> list[SearchResult]`
 - **`VectorRecord`**: Frozen Pydantic v2 model (`id` defaults to RFC 9562 UUIDv7 via `uuid6`, finite non-empty `vector`, optional `text`, shallow-copied `metadata`).
 - **`SearchResult`**: Frozen Pydantic v2 model (`record`, finite `score`; higher is always more similar).

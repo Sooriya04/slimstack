@@ -175,6 +175,41 @@ async def test_delete_idempotent_and_counts() -> None:
     assert await store.get(["1", "2"]) == [None, VectorRecord(id="2", vector=[2.0])]
 
 
+@pytest.mark.asyncio
+async def test_delete_by_metadata_filter_and_validation() -> None:
+    store = InMemoryVectorStore()
+    await store.add(
+        [
+            VectorRecord(id="1", vector=[1.0], metadata={"source": "a.md", "page": 1}),
+            VectorRecord(id="2", vector=[2.0], metadata={"source": "a.md", "page": 2}),
+            VectorRecord(id="3", vector=[3.0], metadata={"source": "b.md", "page": 1}),
+        ]
+    )
+
+    with pytest.raises(ValueError, match="Must specify"):
+        await store.delete()
+    with pytest.raises(ValueError, match="must not be empty"):
+        await store.delete(filter={})
+    with pytest.raises(TypeError, match="sequence of record ID"):
+        await store.delete("1")  # type: ignore[arg-type]
+
+    # Intersection of ids + filter deletes only matching subset
+    assert await store.delete(["1", "3"], filter={"source": "a.md"}) == 1
+    assert await store.get(["1", "2", "3"]) == [
+        None,
+        VectorRecord(id="2", vector=[2.0], metadata={"source": "a.md", "page": 2}),
+        VectorRecord(id="3", vector=[3.0], metadata={"source": "b.md", "page": 1}),
+    ]
+
+    # Filter-only deletion deletes remaining records matching source=a.md
+    assert await store.delete(filter={"source": "a.md"}) == 1
+    assert await store.delete(filter={"source": "a.md"}) == 0
+    assert await store.get(["2", "3"]) == [
+        None,
+        VectorRecord(id="3", vector=[3.0], metadata={"source": "b.md", "page": 1}),
+    ]
+
+
 # ---------------------------------------------------------------------------
 # 4. Similarity Mathematics
 # ---------------------------------------------------------------------------

@@ -14,6 +14,7 @@ from slimstack.vectorstores.base import (
     SimilarityMetric,
     VectorRecord,
     VectorStoreError,
+    _validate_delete_args,
     _validate_vector_values,
 )
 
@@ -184,18 +185,25 @@ class ChromaVectorStore:
 
         return [by_id.get(rec_id) for rec_id in ids]
 
-    async def delete(self, ids: Sequence[str]) -> int:
-        """Idempotently delete records by ID, returning the count of deleted records."""
-        if not ids:
+    async def delete(
+        self,
+        ids: Sequence[str] | None = None,
+        *,
+        filter: Mapping[str, Any] | None = None,
+    ) -> int:
+        """Idempotently delete records by ID and/or metadata filter."""
+        unique_ids, flt = _validate_delete_args(ids, filter)
+        if unique_ids is not None and not unique_ids:
             return 0
 
-        unique_ids = list(dict.fromkeys(ids))
+        get_kwargs: dict[str, Any] = {"include": []}
+        if unique_ids is not None:
+            get_kwargs["ids"] = unique_ids
+        if flt is not None:
+            get_kwargs["where"] = _build_where(flt)
+
         try:
-            existing = await asyncio.to_thread(
-                self._collection.get,
-                ids=unique_ids,
-                include=[],
-            )
+            existing = await asyncio.to_thread(self._collection.get, **get_kwargs)
             found_ids = existing.get("ids") or []
             if not found_ids:
                 return 0

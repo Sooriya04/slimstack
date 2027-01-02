@@ -29,6 +29,19 @@ def test_version_and_exports() -> None:
     assert slimstack.ToolRegistry is not None
     assert issubclass(slimstack.ModelError, Exception)
     assert issubclass(slimstack.ToolError, ValueError)
+    for name in (
+        "Message",
+        "ToolCall",
+        "ToolCallDelta",
+        "Role",
+        "ModelResponse",
+        "StreamChunk",
+        "Usage",
+        "CallbackLike",
+        "LifecycleEvent",
+    ):
+        assert name in slimstack.__all__
+        assert getattr(slimstack, name) is not None
 
 
 def test_loaders_package_exports() -> None:

@@ -11,6 +11,7 @@ from slimstack.vectorstores.base import (
     SimilarityMetric,
     VectorRecord,
     _matches_filter,
+    _validate_delete_args,
     _validate_vector_values,
     compute_similarity,
 )
@@ -72,14 +73,28 @@ class InMemoryVectorStore:
         """Retrieve records by ID in input order, returning None for missing IDs."""
         return [self._records.get(rec_id) for rec_id in ids]
 
-    async def delete(self, ids: Sequence[str]) -> int:
-        """Delete records by ID, returning the count of actually deleted records."""
-        deleted = 0
-        for rec_id in ids:
-            if rec_id in self._records:
-                del self._records[rec_id]
-                deleted += 1
-        return deleted
+    async def delete(
+        self,
+        ids: Sequence[str] | None = None,
+        *,
+        filter: Mapping[str, Any] | None = None,
+    ) -> int:
+        """Delete records by ID and/or metadata filter, returning deleted count."""
+        unique_ids, flt = _validate_delete_args(ids, filter)
+        if unique_ids is not None and not unique_ids:
+            return 0
+        if unique_ids is not None:
+            target_ids = [rid for rid in unique_ids if rid in self._records]
+        else:
+            target_ids = list(self._records)
+        to_delete = [
+            rid
+            for rid in target_ids
+            if flt is None or _matches_filter(self._records[rid], flt)
+        ]
+        for rid in to_delete:
+            del self._records[rid]
+        return len(to_delete)
 
     async def search(
         self,

@@ -19,12 +19,12 @@ Top-level imports in `slimstack` are lazy (PEP 562 `__getattr__`): `import slims
 
 ## Core Features
 
-- **OpenAI-Compatible Models & Streaming:** Sync, async, and SSE streaming (`Model`) with configurable `RetryPolicy` (exponential backoff, jitter, `Retry-After`) and timeouts.
+- **OpenAI-Compatible Models & Streaming:** Async (`agenerate()`) and SSE streaming (`astream()`) via `Model` with configurable `RetryPolicy` (exponential backoff, jitter, `Retry-After`) and timeouts.
 - **Autonomous Agents & Parallel Tools:** Async-first `Agent` loop with `@tool` schema reflection, bounded concurrent tool execution, worker-thread offloading for sync tools, and iteration/execution budgets.
 - **Structured Output & Recovery:** `OutputConfig` and built-in parsers (`PydanticParser`, `JsonParser`, `MarkdownParser`, `XmlParser`, `CsvParser`, `ListParser`, primitives) with bounded output correction.
 - **Human-in-the-Loop (HITL):** Policy-driven tool approval (`ApprovalPolicy`), execution pausing, and resumption with `approve`, `reject`, `edit`, or `cancel` decisions.
 - **Checkpointing & Process-Restart Resume:** Versioned `AgentState` and HITL `InterruptedRunState` persistence across `InMemoryCheckpointStore`, `JSONLCheckpointStore`, and `SQLiteCheckpointStore`, with `resume_run()`, `astream_resume_run()`, retention policies, and abandoned-run inspection.
-- **Memory & RAG Primitives:** Buffer, window, summary, token-buffer, entity, knowledge-graph, and long-term memory alongside document loaders (`TextLoader`, `MarkdownLoader`, and `PDFLoader` via `slimstack[pdf]`), chunkers, embeddings, and vector stores (in-memory in core; Chroma, FAISS, and Qdrant as optional extras).
+- **Memory & RAG Primitives:** Buffer, window, summary, token-buffer, entity, knowledge-graph, and long-term memory alongside document loaders (`TextLoader`, `MarkdownLoader`, and `PDFLoader` via `slimstack[pdf]`), chunkers, embeddings, and vector stores (in-memory in core; Chroma, FAISS, and Qdrant as optional extras, with ID and metadata-filter deletion).
 - **Observability:** Typed lifecycle events (`AgentStartEvent`, `ModelEndEvent`, `ToolStartEvent`, etc.) via `CallbackHandler` and `contextvars` with zero network I/O in core.
 
 ## Installation

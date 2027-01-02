@@ -18,6 +18,7 @@ from slimstack.vectorstores.base import (
     VectorRecord,
     VectorStoreError,
     _matches_filter,
+    _validate_delete_args,
     _validate_vector_values,
 )
 
@@ -160,15 +161,28 @@ class FAISSVectorStore:
         """Retrieve records by ID in input order, returning None for missing IDs."""
         return await asyncio.to_thread(self._get_sync, ids)
 
-    def _delete_sync(self, ids: Sequence[str]) -> int:
-        if not ids:
+    def _delete_sync(
+        self,
+        ids: Sequence[str] | None,
+        flt: Mapping[str, Any] | None,
+    ) -> int:
+        unique_ids, validated_flt = _validate_delete_args(ids, flt)
+        if unique_ids is not None and not unique_ids:
             return 0
-        unique_ids = list(dict.fromkeys(ids))
         with self._lock:
-            to_remove: list[tuple[str, int]] = [
-                (rec_id, self._str_to_int[rec_id])
-                for rec_id in unique_ids
-                if rec_id in self._str_to_int
+            if unique_ids is not None:
+                candidates = [
+                    (rec_id, self._str_to_int[rec_id])
+                    for rec_id in unique_ids
+                    if rec_id in self._str_to_int
+                ]
+            else:
+                candidates = list(self._str_to_int.items())
+            to_remove = [
+                (rec_id, int_id)
+                for rec_id, int_id in candidates
+                if validated_flt is None
+                or _matches_filter(self._records[rec_id], validated_flt)
             ]
             if not to_remove:
                 return 0
@@ -183,9 +197,14 @@ class FAISSVectorStore:
                 raise VectorStoreError(f"FAISS delete failed: {exc}") from exc
             return len(to_remove)
 
-    async def delete(self, ids: Sequence[str]) -> int:
-        """Idempotently delete records by ID, returning the count of deleted records."""
-        return await asyncio.to_thread(self._delete_sync, ids)
+    async def delete(
+        self,
+        ids: Sequence[str] | None = None,
+        *,
+        filter: Mapping[str, Any] | None = None,
+    ) -> int:
+        """Idempotently delete records by ID and/or metadata filter."""
+        return await asyncio.to_thread(self._delete_sync, ids, filter)
 
     def _search_sync(
         self,

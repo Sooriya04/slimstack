@@ -42,6 +42,7 @@ if TYPE_CHECKING:
         AgentEndEvent,
         AgentStartEvent,
         CallbackHandler,
+        CallbackLike,
         ExecutionStatus,
         IterationEvent,
         LifecycleEvent,
@@ -110,7 +111,17 @@ if TYPE_CHECKING:
         estimate_tool_schemas_tokens,
     )
     from slimstack.tools import Tool, ToolError, ToolRegistry, ToolResult, tool
-    from slimstack.types import Chunk, Document
+    from slimstack.types import (
+        Chunk,
+        Document,
+        Message,
+        ModelResponse,
+        Role,
+        StreamChunk,
+        ToolCall,
+        ToolCallDelta,
+        Usage,
+    )
     from slimstack.vectorstores import (
         InMemoryVectorStore,
         SearchResult,
@@ -136,6 +147,7 @@ _EXPORTS: dict[str, str] = {
     "AgentEndEvent": "slimstack.events",
     "AgentStartEvent": "slimstack.events",
     "CallbackHandler": "slimstack.events",
+    "CallbackLike": "slimstack.events",
     "ExecutionStatus": "slimstack.events",
     "IterationEvent": "slimstack.events",
     "LifecycleEvent": "slimstack.events",
@@ -225,6 +237,13 @@ _EXPORTS: dict[str, str] = {
     "tool": "slimstack.tools",
     "Chunk": "slimstack.types",
     "Document": "slimstack.types",
+    "Message": "slimstack.types",
+    "ModelResponse": "slimstack.types",
+    "Role": "slimstack.types",
+    "StreamChunk": "slimstack.types",
+    "ToolCall": "slimstack.types",
+    "ToolCallDelta": "slimstack.types",
+    "Usage": "slimstack.types",
     "InMemoryVectorStore": "slimstack.vectorstores",
     "SearchResult": "slimstack.vectorstores",
     "VectorRecord": "slimstack.vectorstores",

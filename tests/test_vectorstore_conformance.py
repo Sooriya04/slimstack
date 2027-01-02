@@ -99,6 +99,40 @@ async def test_conformance_protocol_and_crud(backend: str, tmp_path: Path) -> No
 
 @pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.asyncio
+async def test_conformance_delete_by_filter(backend: str, tmp_path: Path) -> None:
+    async with _open_store(backend, tmp_path, dimensions=2, name="del_flt") as store:
+        with pytest.raises(ValueError):
+            await store.delete()
+        with pytest.raises(ValueError):
+            await store.delete(filter={})
+        assert await store.delete(filter={"source": "missing.md"}) == 0
+
+        await store.add(
+            [
+                VectorRecord(id="a", vector=[1.0, 0.0], metadata={"source": "doc1.md", "n": 1}),
+                VectorRecord(id="b", vector=[0.8, 0.6], metadata={"source": "doc1.md", "n": 2}),
+                VectorRecord(id="c", vector=[0.0, 1.0], metadata={"source": "doc2.md", "n": 1}),
+            ]
+        )
+
+        # Delete by ids + filter intersection
+        assert await store.delete(["a", "c"], filter={"source": "doc1.md"}) == 1
+        got = await store.get(["a", "b", "c"])
+        assert got[0] is None and got[1] is not None and got[2] is not None
+
+        # Delete by filter only
+        assert await store.delete(filter={"source": "doc1.md"}) == 1
+        assert await store.delete(filter={"source": "doc1.md"}) == 0
+        got2 = await store.get(["a", "b", "c"])
+        assert got2[0] is None and got2[1] is None and got2[2] is not None
+
+        # Delete empty id list with valid filter returns 0
+        assert await store.delete([], filter={"source": "doc2.md"}) == 0
+        assert (await store.get(["c"]))[0] is not None
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.asyncio
 async def test_conformance_validation_and_filtering(backend: str, tmp_path: Path) -> None:
     async with _open_store(backend, tmp_path, dimensions=2, metric="cosine", name="val") as store:
         with pytest.raises(ValueError):

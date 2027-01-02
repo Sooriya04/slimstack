@@ -90,8 +90,13 @@ class VectorStore(Protocol):
         """Retrieve records by ID, preserving input order (None if missing)."""
         ...
 
-    async def delete(self, ids: Sequence[str]) -> int:
-        """Delete records by ID, returning the number of deleted records."""
+    async def delete(
+        self,
+        ids: Sequence[str] | None = None,
+        *,
+        filter: Mapping[str, Any] | None = None,
+    ) -> int:
+        """Delete records by ID and/or exact metadata filter, returning deleted count."""
         ...
 
     async def search(
@@ -105,11 +110,32 @@ class VectorStore(Protocol):
         ...
 
 
-def _matches_filter(record: VectorRecord, flt: Mapping[str, Any]) -> bool:
+def _validate_delete_args(
+    ids: Sequence[str] | None,
+    flt: Mapping[str, Any] | None,
+) -> tuple[list[str] | None, Mapping[str, Any] | None]:
+    if ids is None and flt is None:
+        raise ValueError("Must specify 'ids' or 'filter' when calling delete().")
+    if isinstance(ids, (str, bytes)):
+        raise TypeError("ids must be a sequence of record ID strings, not str or bytes.")
+    if flt is not None:
+        if not isinstance(flt, Mapping):
+            raise TypeError("filter must be a Mapping or None.")
+        if not flt:
+            raise ValueError("filter must not be empty.")
+    unique_ids = list(dict.fromkeys(ids)) if ids is not None else None
+    return unique_ids, flt
+
+
+def _matches_metadata(meta: Mapping[str, Any], flt: Mapping[str, Any]) -> bool:
     for key, expected in flt.items():
-        if key not in record.metadata or record.metadata[key] != expected:
+        if key not in meta or meta[key] != expected:
             return False
     return True
+
+
+def _matches_filter(record: VectorRecord, flt: Mapping[str, Any]) -> bool:
+    return _matches_metadata(record.metadata, flt)
 
 
 def compute_similarity(

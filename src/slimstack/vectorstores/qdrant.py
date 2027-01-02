@@ -15,6 +15,8 @@ from slimstack.vectorstores.base import (
     SimilarityMetric,
     VectorRecord,
     VectorStoreError,
+    _matches_metadata,
+    _validate_delete_args,
     _validate_vector_values,
 )
 
@@ -305,25 +307,55 @@ class QdrantVectorStore:
 
         return [by_id.get(rec_id) for rec_id in ids]
 
-    async def delete(self, ids: Sequence[str]) -> int:
-        """Idempotently delete records by ID, returning the count of deleted records."""
-        if not ids:
+    async def delete(
+        self,
+        ids: Sequence[str] | None = None,
+        *,
+        filter: Mapping[str, Any] | None = None,
+    ) -> int:
+        """Idempotently delete records by ID and/or metadata filter."""
+        unique_ids, flt = _validate_delete_args(ids, filter)
+        q_filter = _build_filter(self._models, flt)
+        if unique_ids is not None and not unique_ids:
             return 0
 
         ready = await self._ensure_collection(self._dimensions)
         if not ready:
             return 0
 
-        unique_ids = list(dict.fromkeys(ids))
-        point_ids = [_to_point_id(rec_id) for rec_id in unique_ids]
         try:
-            existing = await self._client.retrieve(
-                collection_name=self._collection_name,
-                ids=point_ids,
-                with_payload=False,
-                with_vectors=False,
-            )
-            found_ids = [str(pt.id) for pt in existing]
+            if unique_ids is not None:
+                point_ids = [_to_point_id(rec_id) for rec_id in unique_ids]
+                existing = await self._client.retrieve(
+                    collection_name=self._collection_name,
+                    ids=point_ids,
+                    with_payload=flt is not None,
+                    with_vectors=False,
+                )
+                found_ids = [
+                    str(pt.id)
+                    for pt in existing
+                    if flt is None
+                    or _matches_metadata(
+                        (pt.payload or {}).get("_slimstack_meta") or {}, flt
+                    )
+                ]
+            else:
+                found_ids = []
+                next_offset: Any = None
+                while True:
+                    points, next_offset = await self._client.scroll(
+                        collection_name=self._collection_name,
+                        scroll_filter=q_filter,
+                        limit=256,
+                        offset=next_offset,
+                        with_payload=False,
+                        with_vectors=False,
+                    )
+                    found_ids.extend(str(pt.id) for pt in points)
+                    if next_offset is None:
+                        break
+
             if not found_ids:
                 return 0
             await self._client.delete(
